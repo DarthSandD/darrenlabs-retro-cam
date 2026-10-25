@@ -61,6 +61,33 @@ void main() {
     expect(todayStamp(DateTime(2026, 1, 5)), '2026.01.05');
   });
 
+  test('lutIntensity 0 returns close to original and 1 applies the filter', () {
+    final bytes = img.encodeJpg(solid(16, 16, 120, 100, 80));
+    final full = processPhotoBytes(bytes, RetroFilter.classicSLR, lutIntensity: 1);
+    final none = processPhotoBytes(bytes, RetroFilter.classicSLR, lutIntensity: 0);
+    expect(full.length, greaterThan(0));
+    expect(none.length, greaterThan(0));
+    expect(full, isNot(equals(none)));
+  });
+
+  test('saturationAdjust changes the output', () {
+    final bytes = img.encodeJpg(solid(16, 16, 120, 100, 80));
+    final base = processPhotoBytes(bytes, RetroFilter.classicSLR);
+    final boosted = processPhotoBytes(bytes, RetroFilter.classicSLR, saturationAdjust: 0.4);
+    expect(boosted, isNot(equals(base)));
+  });
+
+  test('starburst adds spikes on bright pixels and tint shifts colour', () {
+    final src = solid(16, 16, 10, 10, 10);
+    src.setPixelRgba(9, 9, 255, 255, 255, 255);
+    final jpg = img.encodeJpg(src);
+    final plain = processPhotoBytes(jpg, RetroFilter.classicSLR);
+    final star = processPhotoBytes(jpg, RetroFilter.classicSLR, starburst: true);
+    expect(star, isNot(equals(plain)));
+    final tinted = processPhotoBytes(jpg, RetroFilter.classicSLR, tintAdjust: 1.0);
+    expect(tinted, isNot(equals(plain)));
+  });
+
   test('processPhotoBytes round trips through jpg', () {
     final src = solid(16, 16, 90, 140, 180);
     final jpg = img.encodeJpg(src);

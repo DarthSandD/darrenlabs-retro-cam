@@ -350,6 +350,7 @@ img.Image _colourPass(
   double tempAdjust = 0,
   double tintAdjust = 0,
   double exposureAdjust = 0,
+  double saturationAdjust = 0,
 }) {
   final p = _params[filter]!;
   final temp = p.temp + tempAdjust;
@@ -370,9 +371,10 @@ img.Image _colourPass(
       r += tintAdjust * 6;
       b += tintAdjust * 6;
       final lum = 0.299 * r + 0.587 * g + 0.114 * b;
-      r = lum + (r - lum) * p.saturation;
-      g = lum + (g - lum) * p.saturation;
-      b = lum + (b - lum) * p.saturation;
+      final sat = (p.saturation + saturationAdjust).clamp(0.0, 2.0);
+      r = lum + (r - lum) * sat;
+      g = lum + (g - lum) * sat;
+      b = lum + (b - lum) * sat;
       final bright = p.brightness + exposureAdjust * 20;
       r = ((r - 128) * p.contrast + 128) + bright;
       g = ((g - 128) * p.contrast + 128) + bright;
@@ -563,6 +565,7 @@ img.Image applyPostEffects(
   bool colorFlash = false,
   bool nd = false,
   bool beauty = false,
+  bool starburst = false,
 }) {
   var image = src;
   if (beauty) {
@@ -623,6 +626,38 @@ img.Image applyPostEffects(
     }
     image = out;
   }
+  if (starburst) {
+    final out = img.Image(width: image.width, height: image.height, numChannels: 4);
+    for (var y = 0; y < image.height; y++) {
+      for (var x = 0; x < image.width; x++) {
+        final px = image.getPixel(x, y);
+        out.setPixelRgba(x, y, px.r, px.g, px.b, 255);
+      }
+    }
+    for (var y = 0; y < image.height; y++) {
+      for (var x = 0; x < image.width; x++) {
+        final px = image.getPixel(x, y);
+        final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+        if (lum < 235 || x % 3 != 0 || y % 3 != 0) continue;
+        final len = ((lum - 235) / 20 * 8).round().clamp(2, 12);
+        for (var d = 1; d <= len; d++) {
+          final add = (1 - d / (len + 1)) * 80;
+          for (final pair in [
+            [x + d, y],
+            [x - d, y],
+            [x, y + d],
+            [x, y - d]
+          ]) {
+            final nx = pair[0], ny = pair[1];
+            if (nx < 0 || ny < 0 || nx >= image.width || ny >= image.height) continue;
+            final cur = out.getPixel(nx, ny);
+            out.setPixelRgba(nx, ny, _clamp255(cur.r + add), _clamp255(cur.g + add), _clamp255(cur.b + add), 255);
+          }
+        }
+      }
+    }
+    image = out;
+  }
   return image;
 }
 
@@ -647,6 +682,7 @@ img.Image _processBase(
   double tempAdjust = 0,
   double tintAdjust = 0,
   double exposureAdjust = 0,
+  double saturationAdjust = 0,
   bool fisheye = false,
   bool lightLeak = false,
   bool dust = false,
@@ -654,10 +690,11 @@ img.Image _processBase(
   bool colorFlash = false,
   bool nd = false,
   bool beauty = false,
+  bool starburst = false,
 }) {
   var working = fisheye ? warpFisheye(decoded) : decoded;
-  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust);
-  return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust);
+  return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
 }
 
 Uint8List processPhotoBytes(
@@ -669,6 +706,8 @@ Uint8List processPhotoBytes(
   double tempAdjust = 0,
   double tintAdjust = 0,
   double exposureAdjust = 0,
+  double saturationAdjust = 0,
+  double lutIntensity = 1.0,
   bool fisheye = false,
   bool lightLeak = false,
   bool dust = false,
@@ -676,18 +715,33 @@ Uint8List processPhotoBytes(
   bool colorFlash = false,
   bool nd = false,
   bool beauty = false,
+  bool starburst = false,
 }) {
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {
     throw ArgumentError('Could not decode photo');
   }
-  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
   if (doubleExposureBytes != null) {
     final second = img.decodeImage(doubleExposureBytes);
     if (second != null) {
-      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
       processed = blendImages(processed, secondBase);
     }
+  }
+  if (lutIntensity < 1.0) {
+    final original = (decoded.width == processed.width && decoded.height == processed.height)
+        ? decoded
+        : img.copyResize(decoded, width: processed.width, height: processed.height);
+    final blended = img.Image(width: processed.width, height: processed.height, numChannels: 4);
+    for (var y = 0; y < processed.height; y++) {
+      for (var x = 0; x < processed.width; x++) {
+        final a = processed.getPixel(x, y);
+        final b = original.getPixel(x, y);
+        blended.setPixelRgba(x, y, a.r * lutIntensity + b.r * (1 - lutIntensity), a.g * lutIntensity + b.g * (1 - lutIntensity), a.b * lutIntensity + b.b * (1 - lutIntensity), 255);
+      }
+    }
+    processed = blended;
   }
   processed = _applyFrame(processed, filter);
   if (dateStamp && dateText != null && dateText.isNotEmpty) {

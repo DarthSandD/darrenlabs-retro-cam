@@ -1,14 +1,18 @@
 import 'dart:io';
-import 'dart:typed_data';
+import 'dart:ui' as ui;
 
 import 'package:camera/camera.dart';
+import 'package:image/image.dart' as img;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
 import 'filters.dart';
 
 void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]);
   runApp(const RetroCamApp());
 }
 
@@ -19,7 +23,9 @@ class RetroCamApp extends StatelessWidget {
     return MaterialApp(
       title: 'Retro Cam',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData.dark().copyWith(
+      theme: ThemeData(
+        brightness: Brightness.dark,
+        fontFamily: 'Inter',
         colorScheme: ColorScheme.dark(primary: Colors.amber.shade300, secondary: Colors.amber.shade200),
         scaffoldBackgroundColor: Colors.black,
       ),
@@ -39,6 +45,87 @@ Future<Directory> _galleryDir() async {
 
 const _categories = ['Vintage 135', 'Vintage 120', 'Inst collection', 'Digital', 'Video looks'];
 
+Uint8List _samplePhotoBytes() {
+  final image = img.Image(width: 48, height: 48, numChannels: 4);
+  for (var y = 0; y < 48; y++) {
+    for (var x = 0; x < 48; x++) {
+      image.setPixelRgba(x, y, (x * 255 ~/ 47), (y * 255 ~/ 47), 120, 255);
+    }
+  }
+  return Uint8List.fromList(img.encodeJpg(image, quality: 80));
+}
+
+LinearGradient _cardGradient(RetroFilter filter) {
+  switch (filter.category) {
+    case 'Vintage 120':
+      return const LinearGradient(colors: [Color(0xFF7FB3D5), Color(0xFF2E4053)], begin: Alignment.topLeft, end: Alignment.bottomRight);
+    case 'Inst collection':
+      return const LinearGradient(colors: [Color(0xFFF5CBA7), Color(0xFFA569BD)], begin: Alignment.topLeft, end: Alignment.bottomRight);
+    case 'Digital':
+      return const LinearGradient(colors: [Color(0xFF76D7C4), Color(0xFF1A5276)], begin: Alignment.topLeft, end: Alignment.bottomRight);
+    case 'Video looks':
+      return const LinearGradient(colors: [Color(0xFFEC7063), Color(0xFF641E16)], begin: Alignment.topLeft, end: Alignment.bottomRight);
+    default:
+      return const LinearGradient(colors: [Color(0xFFF0B27A), Color(0xFF7E5109)], begin: Alignment.topLeft, end: Alignment.bottomRight);
+  }
+}
+
+IconData cameraIconForFilter(RetroFilter filter) {
+  switch (filter.category) {
+    case 'Vintage 135':
+      return Icons.photo_camera;
+    case 'Vintage 120':
+      return Icons.camera_roll;
+    case 'Inst collection':
+      return Icons.camera_alt;
+    case 'Digital':
+      return Icons.camera;
+    default:
+      return Icons.videocam;
+  }
+}
+
+Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, Widget? trailing}) {
+  return GestureDetector(
+    onTap: onTap,
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Container(
+          width: 64,
+          height: 64,
+          decoration: BoxDecoration(
+            gradient: _cardGradient(filter),
+            border: Border.all(color: selected ? Colors.amber.shade300 : Colors.white24, width: selected ? 2 : 1),
+            borderRadius: BorderRadius.circular(8),
+          ),
+          clipBehavior: Clip.antiAlias,
+          child: Stack(
+            fit: StackFit.expand,
+            children: [
+              if (thumb != null) Image.memory(thumb, fit: BoxFit.cover) else Container(color: Colors.white12),
+              Center(
+                child: Container(
+                  width: 36,
+                  height: 36,
+                  decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
+                  child: Icon(cameraIconForFilter(filter), color: Color(0xFFF2F2F7), size: 22),
+                ),
+              ),
+              if (trailing != null) Positioned(top: 2, right: 2, child: trailing),
+            ],
+          ),
+        ),
+        const SizedBox(height: 4),
+        SizedBox(
+          width: 72,
+          child: Text(filter.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, fontWeight: selected ? FontWeight.bold : FontWeight.normal, color: selected ? Color(0xFFF2F2F7) : Colors.white70)),
+        ),
+      ],
+    ),
+  );
+}
+
 class PickerPage extends StatefulWidget {
   const PickerPage({super.key});
   @override
@@ -47,6 +134,18 @@ class PickerPage extends StatefulWidget {
 
 class _PickerPageState extends State<PickerPage> {
   final Set<RetroFilter> _hidden = {};
+  final Map<RetroFilter, Uint8List> _thumbs = {};
+
+  @override
+  void initState() {
+    super.initState();
+    final sample = _samplePhotoBytes();
+    for (final f in RetroFilter.values) {
+      try {
+        _thumbs[f] = processPhotoBytes(sample, f);
+      } catch (_) {}
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -95,19 +194,27 @@ class _PickerPageState extends State<PickerPage> {
           for (final category in _categories) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-              child: Text(category, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.bold)),
+              child: Text(category, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500)),
             ),
-            for (final filter in RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)))
-              ListTile(
-                title: Text(filter.label),
-                subtitle: Text(filter.hint),
-                trailing: IconButton(
-                  tooltip: 'Hide this camera',
-                  icon: const Icon(Icons.visibility_off, size: 20),
-                  onPressed: () => setState(() => _hidden.add(filter)),
-                ),
-                onTap: () => Navigator.of(context).pop(filter),
+            Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 8),
+              child: Wrap(
+                spacing: 8,
+                runSpacing: 12,
+                children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
+                  return _cameraCard(
+                    filter: filter,
+                    selected: false,
+                    thumb: _thumbs[filter],
+                    onTap: () => Navigator.of(context).pop(filter),
+                    trailing: GestureDetector(
+                      onTap: () => setState(() => _hidden.add(filter)),
+                      child: Container(decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black54), child: const Icon(Icons.visibility_off, size: 14, color: Color(0xFFF2F2F7))),
+                    ),
+                  );
+                }).toList(),
               ),
+            ),
           ],
           const SizedBox(height: 24),
         ],
@@ -117,23 +224,40 @@ class _PickerPageState extends State<PickerPage> {
 }
 
 class ViewfinderPage extends StatefulWidget {
-  const ViewfinderPage({super.key, required this.filter});
+  const ViewfinderPage({super.key, required this.filter, this.testPreview});
   final RetroFilter filter;
+  final Widget? testPreview;
   @override
   State<ViewfinderPage> createState() => _ViewfinderPageState();
 }
 
 class _ViewfinderPageState extends State<ViewfinderPage> {
   late RetroFilter _filter = widget.filter;
+  bool _videoMode = false;
+  bool _showStrip = false;
+  double _shutterScale = 1.0;
+  final ScrollController _stripController = ScrollController();
+  bool _showStylePad = false;
+  bool _showMenu = false;
+  bool _nightMode = false;
+  double _zoomLevel = 1.0;
+  double _zoomBase = 1.0;
+  bool _showExposure = false;
+  int _aspectIndex = 0;
+  final List<(double, String)> _aspects = [(0.75, '3:4'), (1.333, '4:3'), (1.0, '1:1')];
+  double _padX = 0.5;
+  double _padY = 0.5;
+  double _lutIntensity = 1.0;
+  final Map<RetroFilter, Uint8List> _thumbs = {};
   List<CameraDescription> _cameras = [];
   CameraController? _controller;
   int _cameraIndex = 0;
   bool _flash = false;
   int _timerSeconds = 0;
-  bool _grid = false;
-  bool _showSliders = false;
+  bool _grid = true;
   double _temp = 0;
-  double _tint = 0;
+  double _saturationAdjust = 0;
+  final double _tint = 0;
   double _exposure = 0;
   int _countdown = 0;
   bool _busy = false;
@@ -143,6 +267,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
   void initState() {
     super.initState();
     _initCamera();
+    final sample = _samplePhotoBytes();
+    for (final f in RetroFilter.values) {
+      try {
+        _thumbs[f] = processPhotoBytes(sample, f);
+      } catch (_) {}
+    }
   }
 
   Future<void> _initCamera() async {
@@ -176,12 +306,15 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
     setState(() {
       _controller = controller;
       _cameraIndex = index;
+      _zoomLevel = 1.0;
+      _zoomBase = 1.0;
     });
   }
 
   @override
   void dispose() {
     _controller?.dispose();
+    _stripController.dispose();
     super.dispose();
   }
 
@@ -220,6 +353,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
           tempAdjust: _temp,
           tintAdjust: _tint,
           exposureAdjust: _exposure,
+          saturationAdjust: _saturationAdjust,
+          lutIntensity: _lutIntensity,
         ),
       ),
     );
@@ -239,138 +374,549 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
     if (chosen != null && mounted) setState(() => _filter = chosen);
   }
 
-  Widget _overlayButton({required IconData icon, required VoidCallback? onPressed, Color? color, Widget? child}) {
-    return Container(
-      decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black54),
-      child: IconButton(icon: child ?? Icon(icon, color: color ?? Colors.white, size: 20), onPressed: onPressed),
+  void _updatePad(Offset pos, double w, double h) {
+    setState(() {
+      _padX = (pos.dx / w).clamp(0.0, 1.0);
+      _padY = (pos.dy / h).clamp(0.0, 1.0);
+      _temp = _padX * 2 - 1;
+      _saturationAdjust = (_padX - 0.5) * 0.4;
+      _exposure = (0.5 - _padY) * 2;
+    });
+  }
+
+  IconData _cameraIconFor(RetroFilter f) => cameraIconForFilter(f);
+
+  Widget _menuItem(String label, IconData icon, VoidCallback onTap, {bool active = false, double width = 106}) {
+    return GestureDetector(
+      onTap: onTap,
+      child: SizedBox(
+        width: width,
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.center,
+          children: [
+            Container(
+              width: 68,
+              height: 68,
+              decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.30), border: Border.all(color: active ? Colors.amber.shade300 : Colors.white24)),
+              child: Center(child: Icon(icon, color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 32)),
+            ),
+            const SizedBox(height: 8),
+            Text(label, textAlign: TextAlign.center, style: TextStyle(color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, fontWeight: FontWeight.w400)),
+          ],
+        ),
+      ),
     );
   }
 
-  Widget _slider(String label, double value, ValueChanged<double> onChanged) {
-    return Row(
-      children: [
-        SizedBox(width: 80, child: Text(label)),
-        Expanded(
-          child: Slider(value: value, min: -1, max: 1, divisions: 20, onChanged: onChanged),
-        ),
-        SizedBox(width: 44, child: Text(value.toStringAsFixed(1), textAlign: TextAlign.right)),
-      ],
+  Widget _stylesIcon() {
+    return SizedBox(
+      width: 32,
+      height: 32,
+      child: CustomPaint(painter: _DotsPainter()),
     );
   }
 
   @override
   Widget build(BuildContext context) {
     final controller = _controller;
+    final aspect = _aspects[_aspectIndex];
+    final tone = (_exposure.abs() * 100).round().toString().padLeft(2, '0');
+    final color = (_temp.abs() * 100).round().toString().padLeft(2, '0');
+    final palette = (_lutIntensity * 100).round().toString();
+    final bottomMode = _showStylePad ? 'styles' : (_showExposure ? 'exposure' : 'default');
     return Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
-        child: Column(
+        child: Stack(
           children: [
-            Expanded(
-              child: Stack(
-                fit: StackFit.expand,
-                children: [
-                  if (_error != null)
-                    Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
-                  else if (controller != null && controller.value.isInitialized)
-                    CameraPreview(controller)
-                  else
-                    const Center(child: CircularProgressIndicator()),
-                  if (_grid) const _GridOverlay(),
-                  if (_countdown > 0)
-                    Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.bold))),
-                  Positioned(
-                    top: 8,
-                    left: 8,
-                    right: 8,
-                    child: Row(
+            Column(
+              children: [
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
+                  child: SizedBox(
+                    height: 36,
+                    child: Stack(
+                      alignment: Alignment.center,
                       children: [
-                        _overlayButton(icon: Icons.photo_library, onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()))),
-                        const SizedBox(width: 6),
-                        _overlayButton(icon: Icons.photo, onPressed: _importPhoto),
-                        const Spacer(),
-                        _overlayButton(icon: _flash ? Icons.flash_on : Icons.flash_off, color: _flash ? Colors.amber.shade300 : Colors.white, onPressed: () async {
-                          setState(() => _flash = !_flash);
-                          await controller?.setFlashMode(_flash ? FlashMode.always : FlashMode.off);
-                        }),
-                        const SizedBox(width: 6),
-                        _overlayButton(icon: Icons.timer, onPressed: () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0), child: Text(_timerSeconds == 0 ? 'Off' : '${_timerSeconds}s', style: TextStyle(color: _timerSeconds > 0 ? Colors.amber.shade300 : Colors.white, fontSize: 12))),
-                        const SizedBox(width: 6),
-                        _overlayButton(icon: Icons.grid_on, color: _grid ? Colors.amber.shade300 : Colors.white, onPressed: () => setState(() => _grid = !_grid)),
-                        const SizedBox(width: 6),
-                        _overlayButton(icon: Icons.cameraswitch, onPressed: _cameras.length > 1 ? () => _startCamera((_cameraIndex + 1) % _cameras.length) : null),
-                        const SizedBox(width: 6),
-                        _overlayButton(icon: Icons.tune, color: _showSliders ? Colors.amber.shade300 : Colors.white, onPressed: () => setState(() => _showSliders = !_showSliders)),
+                        Center(
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(20),
+                            child: BackdropFilter(
+                              filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                              child: Container(
+                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white24), borderRadius: BorderRadius.circular(20)),
+                                child: FittedBox(fit: BoxFit.scaleDown, child: Text.rich(TextSpan(children: [TextSpan(text: 'TONE ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$tone  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500)), TextSpan(text: 'COLOR ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$color  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500)), TextSpan(text: 'PALETTE ', style: TextStyle(color: Colors.white70)), TextSpan(text: palette, style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500))], style: TextStyle(fontSize: 13, letterSpacing: 1.0)))),
+                              ),
+                            ),
+                          ),
+                        ),
+                        Align(
+                          alignment: Alignment.centerRight,
+                          child: IconButton(tooltip: 'Controls', icon: Icon(Icons.grid_on, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: () => setState(() => _showMenu = !_showMenu)),
+                        ),
                       ],
                     ),
                   ),
-                  Positioned(
-                    left: 12,
-                    bottom: 12,
-                    child: Column(
-                      crossAxisAlignment: CrossAxisAlignment.start,
-                      children: [
-                        Text(_filter.label, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, shadows: [Shadow(blurRadius: 4, color: Colors.black)])),
-                        Text(_filter.hint, style: const TextStyle(color: Colors.white70, shadows: [Shadow(blurRadius: 4, color: Colors.black)])),
-                      ],
+                ),
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  child: Container(
+                    decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), border: Border.all(color: Colors.white24)),
+                    child: AspectRatio(
+                      aspectRatio: aspect.$1,
+                      child: GestureDetector(
+                        onDoubleTap: () => setState(() => _grid = !_grid),
+                        onScaleStart: (_) => _zoomBase = _zoomLevel,
+                        onScaleUpdate: (d) async {
+                          final controller = _controller;
+                          if (controller == null || !controller.value.isInitialized) return;
+                          final next = (_zoomBase * d.scale).clamp(1.0, 4.0);
+                          try {
+                            await controller.setZoomLevel(next);
+                          } catch (_) {}
+                          if (mounted) setState(() => _zoomLevel = next);
+                        },
+                        child: ClipRRect(
+                          borderRadius: BorderRadius.circular(24),
+                          child: Stack(
+                            fit: StackFit.expand,
+                            children: [
+                            if (widget.testPreview != null)
+                              widget.testPreview!
+                            else if (_error != null)
+                              Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
+                            else if (controller != null && controller.value.isInitialized)
+                              CameraPreview(controller)
+                            else
+                              const Center(child: CircularProgressIndicator()),
+                            if (_temp != 0)
+                              Container(color: _temp > 0 ? Colors.amber.withValues(alpha: _temp * 0.10) : Colors.blue.withValues(alpha: -_temp * 0.10)),
+                            if (_exposure != 0)
+                              Container(color: _exposure > 0 ? Color(0xFFF2F2F7).withValues(alpha: _exposure * 0.08) : Colors.black.withValues(alpha: -_exposure * 0.08)),
+                            if (_grid) const _GridOverlay(),
+                            if (_countdown > 0)
+                              Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.w500))),
+                            Positioned(
+                              top: 10,
+                              left: 0,
+                              right: 0,
+                              child: Center(
+                                child: ClipRRect(
+                                  borderRadius: BorderRadius.circular(16),
+                                  child: BackdropFilter(
+                                    filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white24), borderRadius: BorderRadius.circular(16)),
+                                      child: Text(_filter.label.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 13, fontWeight: FontWeight.w400, letterSpacing: 1.5)),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                            ),
+                            if (_zoomLevel > 1.01)
+                              Positioned(
+                                bottom: 10,
+                                left: 0,
+                                right: 0,
+                                child: Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                                    decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.35), borderRadius: BorderRadius.circular(10)),
+                                    child: Text('${_zoomLevel.toStringAsFixed(1)}x', style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 12, fontWeight: FontWeight.w500)),
+                                  ),
+                                ),
+                              ),
+                            Positioned(
+                              top: 10,
+                              left: 10,
+                              child: GestureDetector(
+                                onTap: () { if (_cameras.length > 1) _startCamera((_cameraIndex + 1) % _cameras.length); },
+                                child: Container(width: 36, height: 36, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
+                              ),
+                            ),
+                          ],
+                          ),
+                        ),
+                      ),
                     ),
                   ),
-                ],
-              ),
+                ),
+                AnimatedSwitcher(
+                  duration: const Duration(milliseconds: 400),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  transitionBuilder: (child, animation) => FadeTransition(
+                    opacity: animation,
+                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)), child: child),
+                  ),
+                  child: bottomMode == 'styles'
+                      ? Column(
+                          key: const ValueKey<String>('styles'),
+                          children: [
+                            const SizedBox(height: 12),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 16),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  GestureDetector(
+                                    onTap: () => setState(() => _showStylePad = false),
+                                    child: Container(width: 40, height: 40, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.transparent, border: Border.all(color: Colors.white24, width: 1.5)), child: Icon(Icons.close, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 20)),
+                                  ),
+                                GestureDetector(
+                                  onPanDown: (d) => _updatePad(d.localPosition, 128, 128),
+                                  onPanUpdate: (d) => _updatePad(d.localPosition, 128, 128),
+                                  child: Container(
+                                    width: 128,
+                                    height: 128,
+                                    decoration: BoxDecoration(
+                                      gradient: const LinearGradient(colors: [Color(0xFF8A8A92), Color(0xFF2B2B30), Color(0xFF0A0A0A)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
+                                      borderRadius: BorderRadius.circular(20),
+                                      border: Border.all(color: Colors.white24),
+                                    ),
+                                    child: Stack(
+                                      children: [
+                                        CustomPaint(size: const Size(128, 128), painter: _DotsPainter(padX: _padX, padY: _padY)),
+                                        Positioned(
+                                          left: _padX * 128 - 11,
+                                          top: _padY * 128 - 11,
+                                          child: Container(width: 22, height: 22, decoration: BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF2F2F7), boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)])),
+                                        ),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                GestureDetector(
+                                  onTap: () => setState(() {
+                                    _padX = 0.5;
+                                    _padY = 0.5;
+                                    _temp = 0;
+                                    _saturationAdjust = 0;
+                                    _exposure = 0;
+                                    _lutIntensity = 1.0;
+                                  }),
+                                  child: Container(width: 40, height: 40, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.transparent, border: Border.all(color: Colors.white24, width: 1.5)), child: Icon(Icons.refresh, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 20)),
+                                ),
+                              ],
+                              ),
+                            ),
+                            const SizedBox(height: 14),
+                            Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 114),
+                              child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) => setState(() => _lutIntensity = v)),
+                            ),
+                            const SizedBox(height: 16),
+                          ],
+                        )
+                      : bottomMode == 'exposure'
+                          ? Padding(
+                              key: const ValueKey<String>('exposure'),
+                              padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
+                              child: Row(
+                                children: [
+                                  const SizedBox(width: 70, child: Text('EXPOSURE', style: TextStyle(color: Colors.white70, fontSize: 11))),
+                                  Expanded(child: Slider(value: _exposure, min: -1, max: 1, divisions: 20, activeColor: Color(0xFFF2F2F7), inactiveColor: Colors.white24, onChanged: (v) => setState(() => _exposure = v))),
+                                  SizedBox(width: 40, child: Text(_exposure.toStringAsFixed(1), textAlign: TextAlign.right, style: const TextStyle(color: Colors.white70, fontSize: 12))),
+                                ],
+                              ),
+                            )
+                          : Padding(
+                              key: const ValueKey<String>('default'),
+                              padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
+                              child: Column(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  Row(
+                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                                children: [
+                                  GestureDetector(onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())), onLongPress: _importPhoto, child: SizedBox(width: 64, child: Center(child: Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: 0.85))))),
+                                  GestureDetector(
+                                    onTap: _capture,
+                                    onTapDown: (_) => setState(() => _shutterScale = 0.92),
+                                    onTapUp: (_) => setState(() => _shutterScale = 1.0),
+                                    onTapCancel: () => setState(() => _shutterScale = 1.0),
+                                    child: AnimatedScale(
+                                      scale: _shutterScale,
+                                      duration: const Duration(milliseconds: 250),
+                                      curve: Curves.easeOutBack,
+                                      child: Container(
+                                        width: 76,
+                                        height: 76,
+                                        decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Color(0xFF8A7A5A), width: 4)),
+                                        child: Center(
+                                          child: Container(
+                                            width: 62,
+                                            height: 62,
+                                            decoration: BoxDecoration(shape: BoxShape.circle, color: _busy ? Colors.white24 : Color(0xFFF2F2F7)),
+                                            child: _busy ? const Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator(strokeWidth: 3)) : null,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                  Tooltip(
+                                    message: 'Cameras',
+                                    child: GestureDetector(
+                                      onTap: () => setState(() {
+                                        _showStrip = !_showStrip;
+                                        if (_showStrip) _showStylePad = false;
+                                      }),
+                                      onLongPress: _openCameraManager,
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          AnimatedSwitcher(
+                                            duration: const Duration(milliseconds: 300),
+                                            switchInCurve: Curves.easeOutCubic,
+                                            transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: ScaleTransition(scale: animation, child: child)),
+                                            child: Icon(_cameraIconFor(_filter), key: ValueKey<RetroFilter>(_filter), size: 32, color: Color(0xFFF2F2F7).withValues(alpha: 0.85)),
+                                          ),
+                                          SizedBox(
+                                            width: 64,
+                                            child: Text(_filter.label, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70, fontSize: 10)),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  ),
+                                    ],
+                                  ),
+                                  if (!_showStrip) const SizedBox(height: 10),
+                                  if (!_showStrip)
+                                    Row(
+                                      mainAxisAlignment: MainAxisAlignment.center,
+                                      children: [
+                                        TextButton(onPressed: () => setState(() {
+                                          _videoMode = false;
+                                          if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
+                                        }), child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                        TextButton(onPressed: () => setState(() {
+                                          _videoMode = true;
+                                          if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
+                                        }), child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                      ],
+                                    ),
+                                ],
+                              ),
+                            ),
+                ),
+                AnimatedSize(
+                  duration: const Duration(milliseconds: 400),
+                  curve: Curves.easeOutCubic,
+                  child: _showStrip
+                      ? Column(
+                          children: [
+                            Padding(
+                              padding: const EdgeInsets.symmetric(vertical: 2),
+                              child: Row(
+                                mainAxisAlignment: MainAxisAlignment.center,
+                                children: [
+                                  TextButton(onPressed: () => setState(() {
+                                    _videoMode = false;
+                                    if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
+                                  }), child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                  TextButton(onPressed: () => setState(() {
+                                    _videoMode = true;
+                                    if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
+                                  }), child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                ],
+                              ),
+                            ),
+                            SizedBox(
+                              height: 96,
+                              child: ListView(
+                                controller: _stripController,
+                                physics: const BouncingScrollPhysics(),
+                                scrollDirection: Axis.horizontal,
+                                padding: const EdgeInsets.symmetric(horizontal: 12),
+                                children: RetroFilter.values.where((f) => _videoMode ? f.category == 'Video looks' : f.category != 'Video looks').map((f) {
+                                  return Padding(
+                                    padding: const EdgeInsets.symmetric(horizontal: 4),
+                                    child: _cameraCard(filter: f, selected: f == _filter, thumb: _thumbs[f], onTap: () => setState(() => _filter = f)),
+                                  );
+                                }).toList(),
+                              ),
+                            ),
+                          ],
+                        )
+                      : const SizedBox.shrink(),
+                ),
+                const Spacer(),
+                Center(child: Container(width: 120, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)))),
+                const SizedBox(height: 8),
+              ],
             ),
-            if (_showSliders)
-              Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
-                child: Column(
-                  children: [
-                    _slider('Temp', _temp, (v) => setState(() => _temp = v)),
-                    _slider('Tint', _tint, (v) => setState(() => _tint = v)),
-                    _slider('Exposure', _exposure, (v) => setState(() => _exposure = v)),
-                  ],
+            if (_showMenu)
+              Positioned.fill(
+                child: GestureDetector(onTap: () => setState(() => _showMenu = false), child: Container(color: Colors.transparent)),
+              ),
+            AnimatedSlide(
+              duration: const Duration(milliseconds: 450),
+              curve: Curves.easeOutCubic,
+              offset: _showMenu ? Offset.zero : const Offset(0, 1),
+              child: AnimatedOpacity(
+                duration: const Duration(milliseconds: 400),
+                opacity: _showMenu ? 1.0 : 0.0,
+                child: Align(
+                  alignment: Alignment.bottomCenter,
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
+                    child: ClipRRect(
+                    borderRadius: BorderRadius.circular(36),
+                    child: BackdropFilter(
+                      filter: ui.ImageFilter.blur(sigmaX: 30, sigmaY: 30),
+                      child: Container(
+                        decoration: BoxDecoration(
+                          gradient: LinearGradient(colors: [Color(0xFFF2F2F7).withValues(alpha: 0.06), Colors.black.withValues(alpha: 0.20)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
+                          border: const Border(top: BorderSide(color: Colors.white24)),
+                        ),
+                        padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
+                        child: Column(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            Center(child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white38, borderRadius: BorderRadius.circular(2)))),
+                            const SizedBox(height: 80),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                _menuItem('FLASH', _flash ? Icons.flash_on : Icons.flash_off, () async {
+                                  setState(() => _flash = !_flash);
+                                  await controller?.setFlashMode(_flash ? FlashMode.always : FlashMode.off);
+                                }, active: _flash),
+                                _menuItem('LIVE', Icons.play_circle_outline, () => setState(() {
+                                  _videoMode = !_videoMode;
+                                  if (_videoMode && _filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
+                                  if (!_videoMode && _filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
+                                }), active: _videoMode),
+                                _menuItem('TIMER', Icons.timer, () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0), active: _timerSeconds > 0),
+                              ],
+                            ),
+                            const SizedBox(height: 48),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                              children: [
+                                _menuItem('EXPOSURE', Icons.exposure, () => setState(() {
+                                  _showExposure = !_showExposure;
+                                  if (_showExposure) _showStylePad = false;
+                                  _showMenu = false;
+                                })),
+                                GestureDetector(
+                                  onTap: () => setState(() {
+                                    _showStylePad = !_showStylePad;
+                                    if (_showStylePad) _showExposure = false;
+                                    _showMenu = false;
+                                  }),
+                                  child: SizedBox(
+                                    width: 106,
+                                    child: Column(
+                                      mainAxisSize: MainAxisSize.min,
+                                      crossAxisAlignment: CrossAxisAlignment.center,
+                                      children: [
+                                        Container(
+                                          width: 68,
+                                          height: 68,
+                                          decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.30), border: Border.all(color: _showStylePad ? Colors.amber.shade300 : Colors.white24)),
+                                        child: Center(child: _stylesIcon()),
+                                      ),
+                                      const SizedBox(height: 6),
+                                        Text('STYLES', textAlign: TextAlign.center, style: TextStyle(color: _showStylePad ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, fontWeight: FontWeight.w400)),
+                                      ],
+                                    ),
+                                  ),
+                                ),
+                                _menuItem('ASPECT', Icons.aspect_ratio, () => setState(() => _aspectIndex = (_aspectIndex + 1) % _aspects.length)),
+                              ],
+                            ),
+                            const SizedBox(height: 48),
+                            Row(
+                              mainAxisAlignment: MainAxisAlignment.center,
+                              children: [
+                                _menuItem('NIGHT MODE', Icons.nightlight_round, () => setState(() {
+                                  _nightMode = !_nightMode;
+                                  _exposure = _nightMode ? 0.3 : 0;
+                                }), active: _nightMode, width: 140),
+                              ],
+                            ),
+                          ],
+                        ),
+                      ),
+                    ),
+                  ),
                 ),
               ),
-            SizedBox(
-              height: 46,
-              child: ListView(
-                scrollDirection: Axis.horizontal,
-                padding: const EdgeInsets.symmetric(horizontal: 12),
-                children: RetroFilter.values.map((f) {
-                  final selected = f == _filter;
-                  return GestureDetector(
-                    onTap: () => setState(() => _filter = f),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
-                      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: selected ? Colors.amber.shade300 : Colors.transparent, width: 3))),
-                      child: Text(f.label, style: TextStyle(fontWeight: selected ? FontWeight.bold : FontWeight.normal, color: selected ? Colors.white : Colors.white60)),
-                    ),
-                  );
-                }).toList(),
-              ),
             ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(24, 4, 24, 12),
-              child: Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  IconButton(tooltip: 'Album', icon: const Icon(Icons.photo_library, size: 28), onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()))),
-                  GestureDetector(
-                    onTap: _capture,
-                    child: Container(
-                      width: 72,
-                      height: 72,
-                      decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 4), color: _busy ? Colors.white24 : Colors.white),
-                      child: _busy ? const Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator(strokeWidth: 3)) : null,
-                    ),
-                  ),
-                  IconButton(tooltip: 'Camera menu', icon: const Icon(Icons.menu, size: 28), onPressed: _openCameraManager),
-                ],
-              ),
-            ),
+          ),
           ],
         ),
       ),
     );
   }
+}
+
+class _LutIntensityBar extends StatelessWidget {
+  const _LutIntensityBar({required this.value, required this.onChanged});
+  final double value;
+  final ValueChanged<double> onChanged;
+
+  @override
+  Widget build(BuildContext context) {
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final w = constraints.maxWidth;
+        return GestureDetector(
+          onPanDown: (d) => onChanged((d.localPosition.dx / w).clamp(0.0, 1.0)),
+          onPanUpdate: (d) => onChanged((d.localPosition.dx / w).clamp(0.0, 1.0)),
+          child: Container(
+            height: 28,
+            color: Colors.transparent,
+            child: Stack(
+              clipBehavior: Clip.none,
+              children: [
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 6,
+                  height: 16,
+                  child: Container(decoration: BoxDecoration(borderRadius: BorderRadius.circular(8), gradient: const LinearGradient(colors: [Color(0xFF7C7C82), Color(0xFFA6A6AB)], begin: Alignment.centerLeft, end: Alignment.centerRight))),
+                ),
+                Positioned(
+                  left: (value * w - 12).clamp(0.0, w - 24),
+                  top: 2,
+                  child: Container(width: 24, height: 24, decoration: BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF2F2F7), border: Border.all(color: Colors.black26, width: 1), boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)])),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _DotsPainter extends CustomPainter {
+  const _DotsPainter({this.padX = 0.5, this.padY = 0.5});
+  final double padX;
+  final double padY;
+  @override
+  void paint(Canvas canvas, Size size) {
+    final hx = (padX * 10).round().clamp(0, 10);
+    final hy = (padY * 10).round().clamp(0, 10);
+    for (var x = 0; x <= 10; x++) {
+      for (var y = 0; y <= 10; y++) {
+        final onCross = x == hx || y == hy;
+        var alpha = onCross ? 0.95 : 0.45;
+        alpha *= 1.0 - (y / 10) * 0.5;
+        final paint = Paint()..color = Color(0xFFF2F2F7).withValues(alpha: alpha);
+        canvas.drawCircle(Offset((x + 0.5) / 11 * size.width, (y + 0.5) / 11 * size.height), 1.5, paint);
+      }
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant CustomPainter oldDelegate) => oldDelegate is _DotsPainter && (oldDelegate.padX != padX || oldDelegate.padY != padY);
 }
 
 class _GridOverlay extends StatelessWidget {
@@ -391,18 +937,23 @@ class _GridOverlay extends StatelessWidget {
 }
 
 class DarkroomPage extends StatefulWidget {
-  const DarkroomPage({super.key, required this.originalBytes, required this.filter, this.tempAdjust = 0, this.tintAdjust = 0, this.exposureAdjust = 0});
+  const DarkroomPage({super.key, required this.originalBytes, required this.filter, this.tempAdjust = 0, this.tintAdjust = 0, this.exposureAdjust = 0, this.saturationAdjust = 0, this.lutIntensity = 1.0});
   final Uint8List originalBytes;
   final RetroFilter filter;
   final double tempAdjust;
   final double tintAdjust;
   final double exposureAdjust;
+  final double lutIntensity;
+  final double saturationAdjust;
   @override
   State<DarkroomPage> createState() => _DarkroomPageState();
 }
 
 class _DarkroomPageState extends State<DarkroomPage> {
   late RetroFilter _filter = widget.filter;
+  late double _lutIntensity = widget.lutIntensity;
+  late double _tintAdjust = widget.tintAdjust;
+  bool _starburst = false;
   Uint8List? _shown;
   bool _dateStamp = false;
   Uint8List? _doubleBytes;
@@ -430,8 +981,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
           dateText: todayStamp(DateTime.now()),
           doubleExposureBytes: _doubleBytes,
           tempAdjust: widget.tempAdjust,
-          tintAdjust: widget.tintAdjust,
+          tintAdjust: _tintAdjust,
           exposureAdjust: widget.exposureAdjust,
+          saturationAdjust: widget.saturationAdjust,
+          lutIntensity: _lutIntensity,
           fisheye: _fisheye,
           lightLeak: _lightLeak,
           dust: _dust,
@@ -439,6 +992,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
           colorFlash: _colorFlash,
           nd: _nd,
           beauty: _beauty,
+          starburst: _starburst,
         ));
     if (mounted) {
       setState(() {
@@ -493,6 +1047,36 @@ class _DarkroomPageState extends State<DarkroomPage> {
                   : Image.memory(_shown!, fit: BoxFit.contain),
             ),
           ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+            child: Row(
+              children: [
+                const SizedBox(width: 40, child: Text('LUT')),
+                Expanded(
+                  child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) {
+                    setState(() => _lutIntensity = v);
+                    _reprocess();
+                  }),
+                ),
+                SizedBox(width: 44, child: Text('${(_lutIntensity * 100).round()}%', textAlign: TextAlign.right)),
+              ],
+            ),
+          ),
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 0),
+            child: Row(
+              children: [
+                const SizedBox(width: 40, child: Text('Tint')),
+                Expanded(
+                  child: Slider(value: _tintAdjust, min: -1, max: 1, divisions: 20, activeColor: Color(0xFFF2F2F7), inactiveColor: Colors.white24, onChanged: (v) {
+                    setState(() => _tintAdjust = v);
+                    _reprocess();
+                  }),
+                ),
+                SizedBox(width: 44, child: Text(_tintAdjust.toStringAsFixed(1), textAlign: TextAlign.right)),
+              ],
+            ),
+          ),
           SizedBox(
             height: 44,
             child: ListView(
@@ -506,7 +1090,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
                     label: Text(f.label),
                     selected: selected,
                     selectedColor: Colors.amber.shade300,
-                    labelStyle: TextStyle(color: selected ? Colors.black : Colors.white),
+                    labelStyle: TextStyle(color: selected ? Colors.black : Color(0xFFF2F2F7)),
                     onSelected: (_) {
                       setState(() => _filter = f);
                       _reprocess();
@@ -525,6 +1109,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
                 _effectSwitch('Fisheye lens', _fisheye, (v) => setState(() => _fisheye = v)),
                 _effectSwitch('Prism lens', _prism, (v) => setState(() => _prism = v)),
                 _effectSwitch('Colour flash', _colorFlash, (v) => setState(() => _colorFlash = v)),
+                _effectSwitch('Starburst', _starburst, (v) => setState(() => _starburst = v)),
                 _effectSwitch('ND filter', _nd, (v) => setState(() => _nd = v)),
                 _effectSwitch('Beauty smoothing', _beauty, (v) => setState(() => _beauty = v)),
                 if (_doubleBytes != null)
@@ -642,7 +1227,7 @@ class _CollagePageState extends State<CollagePage> {
                         fit: StackFit.expand,
                         children: [
                           Image.file(file, fit: BoxFit.cover),
-                          if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Colors.white)),
+                          if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Color(0xFFF2F2F7))),
                         ],
                       ),
                     );

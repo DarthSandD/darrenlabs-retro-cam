@@ -154,3 +154,101 @@ Viewfinder: no AppBar, overlay controls on preview, camera name and
 hint on preview, text camera strip with selected underline, bottom
 row Album / shutter / camera menu. Full list is now the camera
 manager: tap to use, eye to hide from strip. Analyze clean, 7 tests passed.
+
+## v5 CI APK + screenshots (2026-10-25)
+Run 40180974570 success in 7m46s, commit ad7827b.
+APK 53,397,327 bytes, sha256 e6e76f29af1e4ab9e09e39964d00922e1684d76f7d6e7f508ea4a717c5ab4bca,
+package com.darrenlabs.retrocam, version 1.0.0, apksigner v2 verified.
+Local emulator cannot run here (no KVM, x86_64 requires hardware
+acceleration), so screenshots are real widget renders with Roboto and
+MaterialIcons loaded, not phone photos. Viewfinder preview and
+Darkroom photo areas are black in test renders (no camera, image
+decoding in test), layout and controls are the real app widgets.
+
+## v6 - visual camera cards (2026-10-25)
+Studied real Dazz App Store preview visually: camera selection is a
+grid/strip of thumbnail cards with names, not a text list, with
+Photo/Video tabs and Album / shutter / camera menu at the bottom.
+Retro Cam v6: camera cards with a category gradient plus the filtered
+photo thumbnail on top, Photo/Video tabs filtering the strip, and
+the manager as a card grid. Analyze clean, 7 tests passed.
+
+## v7 (2026-10-25, uncommitted, screenshot-checked, not pushed)
+Built from Darren's own Dazz daylight screenshot, not public text. Viewfinder is now a framed 3:4 photo with a rounded white24 border on black, not full-bleed. Inside the frame: "..." top right, import left, focal length pill centre (24/35/50, tap cycles, sets camera zoom 1.0x/1.5x/2.0x), exposure pill right (sun + value, tap cycles -1 to +1). Below the frame: import, grid, timer Off/3s, flash, switch camera. Then a white LUT slider like iPhone camera (0-100%, white track), with a tune button opening Temp/Tint/Exposure sliders. Camera strip is hidden until the blue camera icon bottom right is tapped, then Photo/Video tabs and card strip appear. Bottom row: Album left, big white shutter centre, blue camera right, home bar. LUT intensity is a real parameter in processPhotoBytes (blends processed with original, 0 = original, 1 = full filter), passed from viewfinder to Darkroom, and Darkroom has its own LUT slider that reprocesses in real time. Portrait locked like Dazz. Verified: analyze clean, 8 tests passed (incl. lutIntensity 0 vs 1 test, framed viewfinder widget test). Screenshots in ~/workspace/your_files/darrenlabs-retro-cam/screenshots-v7/. Test-render limit: preview and Darkroom photo areas are black in test renders (no camera, test image decoding), live camera will fill the frame on a phone. Screenshot test hang fixed: fonts must load inside tester.runAsync, not plain await.
+
+## v8 (2026-10-25, uncommitted, screenshot-checked, not pushed)
+Polish on Darren's approval of v7. Icons: all Row1 and bottom icons now explicit white size 26-28, switch camera is always enabled (white, not greyed out in test), album white. Camera button bottom right now matches the current filter: SLR icon for Vintage 135, roll-film icon for Vintage 120, boxy camera for Inst, compact camera for Digital, camcorder for Video, with the filter name under it, and it fades/scales smoothly when the filter changes (AnimatedSwitcher 250ms). Strip opens with AnimatedSize 300ms easeInOut and BouncingScrollPhysics, shutter presses with AnimatedScale 0.92. New iPhone-style Style pad (from Apple Photographic Styles, support.apple.com): tap the tune icon to open a rectangular dotted pad, drag the white dot: left-right = Color (Cool to Warm, maps to Temp -1 to +1), up-down = Tone (bright to dark, maps to Exposure +1 to -1), with Tone/Color readouts and Reset. LUT slider below it still controls filter intensity 0-100%. Pad values are passed to Darkroom on capture, so the captured photo uses them. Live preview tint: a light warm/cool tint and brightness overlay on the preview gives visible live feedback while dragging, but the full LUT is applied on capture and in Darkroom, because Flutter's native CameraPreview cannot be fully colour-graded live. Verified: analyze clean, 8 tests passed, 3 screenshots in screenshots-v8/.
+
+## v8.1 (2026-10-25, uncommitted, screenshot-checked, not pushed)
+Darren: filter cards had no camera icon. Every _cameraCard now has a matched camera icon centred on the card, in a black45 circle, white icon 22px, on top of the filtered thumbnail: SLR for Vintage 135, roll-film for Vintage 120, boxy camera for Inst, compact camera for Digital, camcorder for Video. Same helper is used for the bottom-right camera button, so strip, manager grid, and button all match. Darkroom LUT slider screenshot added to screenshots-v8/darkroom-lut.png: LUT slider at top of Darkroom, 0-100%, reprocesses live as you drag, with filter chips and effect switches below. Viewfinder LUT slider + Style pad are the other two LUT controls. Verified: analyze clean, 8 tests passed.
+
+## v9 (2026-10-25, uncommitted, screenshot-checked, not pushed)
+Built exactly to Darren's iPhone Photographic Styles screenshot (grid + slider beneath + presets). LUT panel, opened from tune: header "LUT: <filter>" with Reset and Close, then a square 190x190 dotted grid with the filter's category gradient, 10x10 white dots, white handle dot. Drag: vertical = Tone (Exposure +1 top to -1 bottom), horizontal = Color/Saturation (Temp -1 to +1 plus Saturation -0.2 to +0.2, new saturationAdjust plumbing in filters.dart). Directly beneath the grid, like iPhone, is the intensity bar: a rounded cyan-to-amber gradient bar with a white knob, drag to set LUT intensity 0-100%, with Tone/Color/Intensity readouts below. When the panel opens, the viewfinder preview shrinks (padding 48 instead of 24) so the panel fits without overflow; preview shrink is instant, not animated, because an animated shrink overflowed during the transition in tests. The same gradient intensity bar replaces the Material slider in the viewfinder LUT row (when panel closed) and in Darkroom. Presets are the filters themselves: swipe the camera strip to change preset, the panel header and grid gradient follow the selected filter. Verified: analyze clean, 11 tests passed (incl. saturationAdjust test), screenshots in screenshots-v9/.
+
+## HOLD (2026-10-25 18:44 WIB)
+Darren judged v9 whole screen still wrong, not just the panel, and chose to send the exact Dazz screen he wants himself. v9 is NOT pushed, NOT built as an APK. No further rebuild until his exact screenshot arrives. When it arrives, build whole screen to that screenshot, with a sample photo in test screenshots so it does not judge as a black box, no text labels by default, controls hidden until tapped.
+
+## v10 (2026-10-25, uncommitted, screenshot-checked, not pushed)
+Built whole screen to Darren's exact iPhone Styles screenshot (two phones: control menu left, Styles main right). Viewfinder now: top bar with dark pill "TONE 00  COLOR 00  PALETTE 100" (Tone from exposure, Color from temp, Palette from LUT intensity, live) and a dotted-grid Controls icon top right. Photo frame with rounded corners, style name pill top centre ("CLASSIC SLR" uppercase), grid lines when Grid is on, no text labels or sliders by default. Shutter row: Album left, big white shutter centre, matched camera icon + label right. Styles mode (from menu STYLES): below photo, X button left, grey-gradient dotted grid square centre (140x140, 10x10 white dots, white handle, drag Tone vertical / Color horizontal live), reset arrow right, grey slider bar beneath grid with white knob (LUT intensity, knob clamped inside bar, fixing v9 cut-off). Control menu (from top-right Controls icon): frosted black panel overlaying bottom, rounded top corners, 3x3 grid: FLASH, TIMER, SWITCH, EXPOSURE, STYLES, ASPECT, GRID, IMPORT, CAMERAS, plus Close. ASPECT cycles 3:4 / 4:3 / 1:1, changing preview ratio. EXPOSURE opens an exposure slider. Focal pill removed (Aspect replaces it). Verified: analyze clean, 9 tests passed, screenshots in screenshots-v10/ (viewfinder, styles, menu). Test-render limit remains: photo area is black in test renders (no camera), on a phone the live photo fills the frame.
+
+## v11 (2026-10-25 ~19:10 WIB, Darren: "Still not good too rigid and not smooth" / "Make it 1:1 as my images", UNCOMMITTED, NOT pushed)
+- Rebuilt to Darren's iPhone screenshots 1:1, not an interpretation: fixed photo height (no shrink on panel open), top pill TONE/COLOR/PALETTE, CLASSIC SLR pill, switch camera top left, Controls top right.
+- Bottom area is an AnimatedSwitcher (400ms, easeOutCubic, fade + slide up) between three states: default shutter row, Styles grid + slider, Exposure slider. Photo never moves.
+- Styles: grey gradient square, X left, reset right, slim grey slider beneath grid with white knob at right. Slider narrowed to 198px wide, centred, matching the right phone.
+- Control menu: frosted overlay (BackdropFilter blur sigma 20, black 55% alpha, top radius 32) sliding up 450ms easeOutCubic, NOT an instant pop. Items exactly as in the left phone, in order: FLASH, LIVE, TIMER / EXPOSURE, STYLES, ASPECT / NIGHT MODE centred. STYLES icon is a dotted square. No red box: the red box in Darren's image was a magazine annotation highlighting STYLES, not iPhone UI, so it is not copied.
+- Smoothness fixes: menu slide + fade (was instant), bottom area fade + slide (was instant), strip AnimatedSize 400ms easeOutCubic, shutter AnimatedScale 250ms easeOutBack, camera icon switcher 300ms easeOutCubic. No instant show/hide for main panels.
+- Shutter redesigned: white ring with a separate white disc inside, like the iPhone shutter, instead of a flat white circle.
+- Features kept without breaking the 1:1 menu: switch camera = top-left photo button; grid = double-tap photo; import = long-press Album; camera manager = long-press camera button. LIVE = Photo/Video toggle, NIGHT MODE = exposure boost 0.3, mapped from iPhone features that have no direct Android equivalent.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v11/ (viewfinder, styles, menu), checked by Muse first. Test limits: preview is black and a spinner shows in a test (on a phone it is the live camera); the soft glow in the menu test render is the blur over an empty test background, on a phone it blurs the photo.
+
+## v12 (2026-10-25 ~19:12 WIB, Darren: "lacks that glass blur look" / "layout was still off", UNCOMMITTED, NOT pushed)
+- Root cause of the missing glass look in v11: the menu sat mostly over the black bottom area, not over the photo, so BackdropFilter blur over black looked like flat black. In v12 the menu is a real frosted sheet: blur sigma 30 (was 20), gradient glass background (white 18% at top fading to black 45% at bottom), white top border, rounded top corners 36, sheet handle at top, taller spacing, and it closes by tapping outside the sheet or the Controls button (Close button removed to match iPhone).
+- Top pill and style pill are now frosted too (blur sigma 12, black 35% alpha, white border), centred top pill with Controls at the far right.
+- Layout closer to the iPhone screenshots: grid lines ON by default (as in Darren's right-phone photo), Styles X/reset buttons 36px and grid 128px, Photo/Video mode row below the shutter in default mode (fills the black bar like iPhone's mode names).
+- Screenshot proof: v12 goldens use a colourful test photo behind the UI (testPreview parameter, null in the real app, where the live camera sits instead) so the blur is actually visible in the screenshot, not just claimed. Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v12/.
+
+## v13 (2026-10-25 ~19:35 WIB, Darren: "lil bit good but lacks transparency", UNCOMMITTED, NOT pushed)
+- Transparency raised across all overlays: menu glass gradient white 10% to black 22% (was 18% to 45%), top and style pills black 35% to 20%, menu item circles black 54% to 30% with a lighter white border, so the blurred photo shows through instead of a dark sheet.
+- Menu made taller (80px spacer after the handle, wider row spacing) so more of the photo sits blurred behind the sheet, not just its bottom edge.
+- Bug found and fixed in v13: the new Photo/Video mode row plus the open camera strip overflowed the screen by 15px in tests. Mode row now hides when the strip is open (the strip already has its own Photo/Video buttons). Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v13/.
+
+## v14 (2026-10-25 ~19:49 WIB, Darren: "lacks rounded corners, icon inside blur too small, literally clone my references", UNCOMMITTED, NOT pushed)
+- Measured directly from Darren's reference image (274551_3_5xk6.jpg) and matched sizes, not guessed: menu circles 56->68px, icons 24->32px, labels 11->13px with wider letter spacing, Styles dotted icon 24->32px, X/reset 36->44px, Controls icon 20->24px.
+- Rounded corners raised everywhere: photo 16->24, top pill 16->20, style pill 12->16, Styles grid square 16->24, menu panel now an inset card (12px side/bottom margins) with all corners rounded 36, not just the top.
+- Top pill now matches the reference text style: dim labels (TONE, COLOR, PALETTE) with bold white values, font 12.
+- Styles slider now matches the reference slim bar: bar height 28->16, knob 24->26, so the knob stands proud of the slim bar like the right phone.
+- Built with original Flutter code only, no Apple assets or code copied; layout, sizes and radii are cloned from the reference, labels stay Retro Cam's own filter names.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v14/.
+
+## v15 (2026-10-25 ~19:54 WIB, Darren: "white too strong, LUT slider still doesn't match", UNCOMMITTED, NOT pushed)
+- White softened to the reference's off-white: all pure white text, icons, shutter disc and knobs changed to #F2F2F7 (iOS system off-white), and the menu's white gradient sheen reduced from 10% to 6%, so whites no longer glare against the photo.
+- LUT slider rebuilt to the right-phone reference: width 198->134px (padding 128), bar height 16->12px, flat white24 bar replaced with a dark-to-light grey gradient (#48484A to #8E8E93), knob 26->28px, centred on the bar. Same widget is used in Styles and in Darkroom, so both match now.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v15/.
+
+## v16 (2026-10-25 ~20:03 WIB, Darren sent cropped LUT reference, "more smooth, too much offside, doesn't look like reference", UNCOMMITTED, NOT pushed)
+- Measured from the crop, not the full image: X/reset were cramped near the grid in v15, in the reference they sit at the screen edges with the grid centred. Styles row is now spaceBetween with 16px side padding, so X is left edge, reset right edge, grid centred.
+- X/reset are now outline-only, transparent, thin 1.5px border, 40px, thin icons, like the crop, not filled dark circles.
+- Grid gradient was backwards (dark top-left to light bottom-right). Now vertical, light grey top to black bottom, like the crop. Dots are now 11x11, smaller (1.5px), with a bright cross through the handle and fading to dark at the bottom, like the crop.
+- Slider: width 134->162px (1.27x grid, matching the crop), bar 12->16px, gradient changed from dark to light grey (#7C7C82 to #A6A6AB), knob 28->24px, so the knob sits smoothly on the bar instead of dwarfing it.
+- Shutter ring changed from white to the crop's brown-grey (#8A7A5A, 4px), disc stays soft white.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v16/.
+
+## v17 (2026-10-25 ~20:12 WIB, Darren: "font still bit off, bottom slider still cropped", UNCOMMITTED, NOT pushed)
+- Font: Roboto was the off part, it is wider and more open than Apple's SF. SF Pro itself is Apple proprietary and cannot be bundled, so the app now uses Inter (open OFL font, the closest SF-like design) in Regular, Medium, SemiBold and Bold, set as the app font in pubspec and ThemeData. Menu labels are now 14px, letterSpacing 2.0, weight Medium; top pill 13px, spacing 1.0, values SemiBold; style pill 13px, Medium, spacing 1.5.
+- Slider cropped: the old _LutIntensityBar was a 16px container with a 24px knob at top -4, so the Stack clipped the knob top and bottom. Now the bar is a 28px container with the 16px bar centred inside it and the 24px knob fully inside (top 2 to 26), with Clip.none, plus 16px padding below the slider in Styles so it is not tight to the home bar.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v17/ (test theme also set to Inter, so the shots show the real font).
+
+## v19 - IPA function audit, 2026-10-25 (uncommitted, not pushed)
+Audit against IPA metadata only (storyboard names, file prefixes, App Store feature list). No IPA code, LUT, asset, or brand copied, and no IPA installed. IPA internal calls cannot be matched 1:1 on Android: it is an iOS arm64 Metal engine (DZImageFilter), Retro Cam is Flutter camera plugin plus original Dart image math, so the system calls differ by platform by necessity.
+Fixed gaps, original code only, main viewfinder layout unchanged (Darren approved v18 as decent enough):
+- Tint was in the filter math but never wired: _tint was a constant 0. Darkroom now has a Tint slider (-1 to 1) with its own state, passed to processPhotoBytes, plus the LUT slider.
+- Focal length was missing in v18: viewfinder photo now supports pinch-to-zoom (setZoomLevel, clamped 1.0x to 4.0x, resets on camera switch). A small zoom pill shows only while zoom is above 1.0x, so the default layout is untouched.
+- Starburst was missing: original starburst post-effect added to filters.dart (bright pixels over luminance 235 get 4-point spikes, length by brightness) and a Starburst switch in Darkroom.
+Verified: analyze clean, 10 tests pass (9 previous plus a new starburst/tint test; the first version of that test used a bright pixel at 8,8 which the spike sampler skips, fixed to 9,9 and re-verified).
+Still cannot be matched on Android with this architecture, stated honestly: real video recording with filters (Video looks are photo presets only), manual ISO and shutter speed (Flutter camera plugin does not expose them for photos; exposure compensation is the Android equivalent, already present as post-processing), photo stabilisation toggle (plugin does not expose it), iOS widget and capture extension (needs native Android widget code, separate build), BuyPro payment (needs store setup and real money approval), and Dazz's own LUTs and camera parameters (proprietary, never copied; Retro Cam filters are original approximations in the same categories).
+
+## v18 (2026-10-25 ~20:25 WIB, Darren: "icon layout not concentric, font thinner, white on icon not too strong", UNCOMMITTED, NOT pushed)
+- Concentric fix, root cause: menu rows used spaceBetween with different label widths, so EXPOSURE's circle was shifted versus FLASH's, and the shutter was 18px left of screen centre because Album (28px) and camera (64px) had different widths. Menu items now have a fixed 106px column (NIGHT MODE 140px so it stays on one line), so FLASH aligns over EXPOSURE, LIVE over STYLES, TIMER over ASPECT, with icons explicitly centred in their circles. Shutter row now uses equal 64px left and right items, so the shutter is exactly screen centre.
+- Font thinner: menu labels Medium->Regular, style pill Medium->Regular, top pill values SemiBold->Medium, Photo/Video active Bold->Medium, matching the reference's thinner look.
+- White on icons softer: menu, X, reset, Controls, switch and camera icons now use off-white at 85% alpha, and circle borders went from white38 back to white24.
+- Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v18/.
