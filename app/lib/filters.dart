@@ -186,6 +186,8 @@ extension RetroFilterInfo on RetroFilter {
     }
   }
 
+  FrameKind get frame => _params[this]!.frame;
+
   String get hint {
     switch (this) {
       case RetroFilter.slide35:
@@ -780,4 +782,77 @@ String todayStamp(DateTime now) {
   final m = now.month.toString().padLeft(2, '0');
   final d = now.day.toString().padLeft(2, '0');
   return '$y.$m.$d';
+}
+
+
+/// Live preview colour matrix, approximating _colourPass without grain,
+/// vignette, scanlines, or frames. Grain and frames are still applied on
+/// capture and in Darkroom, where the full image is processed. The matrix
+/// is GPU-accelerated in Flutter, so tapping a filter in the picker changes
+/// the live viewfinder immediately instead of waiting for a full process.
+List<double> livePreviewMatrix(
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  double saturationAdjust = 0,
+  double lutIntensity = 1.0,
+}) {
+  final params = _params[filter]!;
+  final temp = params.temp + tempAdjust;
+  final sat = (params.saturation + saturationAdjust).clamp(0.0, 2.0);
+  final bright = params.brightness + exposureAdjust * 20;
+  // Identity 4x5 matrix.
+  List<double> m = [1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0];
+  List<double> apply(List<double> next) {
+    // out = next * m, for 4x5 colour matrices.
+    final out = List<double>.filled(20, 0);
+    for (var i = 0; i < 4; i++) {
+      for (var j = 0; j < 4; j++) {
+        var sum = 0.0;
+        for (var k = 0; k < 4; k++) {
+          sum += next[i * 5 + k] * m[k * 5 + j];
+        }
+        out[i * 5 + j] = sum;
+      }
+      var off = next[i * 5 + 4];
+      for (var k = 0; k < 4; k++) {
+        off += next[i * 5 + k] * m[k * 5 + 4];
+      }
+      out[i * 5 + 4] = off;
+    }
+    return out;
+  }
+
+  // 1. Temperature and tint, as additive offsets.
+  m = apply([1, 0, 0, 0, temp * 12 + tintAdjust * 6, 0, 1, 0, 0, -tintAdjust * 12, 0, 0, 1, 0, -temp * 12 + tintAdjust * 6, 0, 0, 0, 1, 0]);
+  // 2. Saturation around luminance.
+  const lumR = 0.299, lumG = 0.587, lumB = 0.114;
+  final inv = 1 - sat;
+  m = apply([
+    lumR * inv + sat, lumG * inv, lumB * inv, 0, 0,
+    lumR * inv, lumG * inv + sat, lumB * inv, 0, 0,
+    lumR * inv, lumG * inv, lumB * inv + sat, 0, 0,
+    0, 0, 0, 1, 0,
+  ]);
+  // 3. Contrast and brightness: (v - 128) * contrast + 128 + bright.
+  final c = params.contrast;
+  final off = 128 * (1 - c) + bright;
+  m = apply([c, 0, 0, 0, off, 0, c, 0, 0, off, 0, 0, c, 0, off, 0, 0, 0, 1, 0]);
+  // 4. Fade toward 32 grey.
+  final f = params.fade;
+  final fadeOff = 32 * f;
+  final fadeScale = 1 - f;
+  m = apply([fadeScale, 0, 0, 0, fadeOff, 0, fadeScale, 0, 0, fadeOff, 0, 0, fadeScale, 0, fadeOff, 0, 0, 0, 1, 0]);
+  // 5. LUT intensity: blend the processed matrix with identity.
+  final lut = lutIntensity.clamp(0.0, 1.0);
+  if (lut < 1.0) {
+    final blended = List<double>.filled(20, 0);
+    for (var i = 0; i < 20; i++) {
+      final identity = (i % 6 == 0 && i < 16) ? 1.0 : 0.0;
+      blended[i] = m[i] * lut + identity * (1 - lut);
+    }
+    m = blended;
+  }
+  return m;
 }

@@ -88,6 +88,23 @@ void main() {
     expect(tinted, isNot(equals(plain)));
   });
 
+  test('livePreviewMatrix is identity at LUT 0 and greys mono filters', () {
+    List<double> apply(List<double> m, double r, double g, double b) => [
+      m[0] * r + m[1] * g + m[2] * b + m[4],
+      m[5] * r + m[6] * g + m[7] * b + m[9],
+      m[10] * r + m[11] * g + m[12] * b + m[14],
+    ];
+    final identity = livePreviewMatrix(RetroFilter.classicSLR, lutIntensity: 0);
+    final idOut = apply(identity, 200, 50, 50);
+    expect(idOut[0], closeTo(200, 1));
+    expect(idOut[1], closeTo(50, 1));
+    expect(idOut[2], closeTo(50, 1));
+    final mono = livePreviewMatrix(RetroFilter.monoClassic);
+    final monoOut = apply(mono, 200, 50, 50);
+    expect((monoOut[0] - monoOut[1]).abs(), lessThan(15));
+    expect((monoOut[1] - monoOut[2]).abs(), lessThan(15));
+  });
+
   test('processPhotoBytes round trips through jpg', () {
     final src = solid(16, 16, 90, 140, 180);
     final jpg = img.encodeJpg(src);

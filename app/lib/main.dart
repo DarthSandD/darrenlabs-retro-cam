@@ -8,7 +8,9 @@ import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 
+import 'camera_icons.dart';
 import 'filters.dart';
+import 'spring.dart';
 
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
@@ -46,44 +48,20 @@ Future<Directory> _galleryDir() async {
 const _categories = ['Vintage 135', 'Vintage 120', 'Inst collection', 'Digital', 'Video looks'];
 
 Uint8List _samplePhotoBytes() {
-  final image = img.Image(width: 48, height: 48, numChannels: 4);
-  for (var y = 0; y < 48; y++) {
-    for (var x = 0; x < 48; x++) {
-      image.setPixelRgba(x, y, (x * 255 ~/ 47), (y * 255 ~/ 47), 120, 255);
+  final image = img.Image(width: 96, height: 96, numChannels: 4);
+  for (var y = 0; y < 96; y++) {
+    for (var x = 0; x < 96; x++) {
+      image.setPixelRgba(x, y, (x * 255 ~/ 95), (y * 255 ~/ 95), 120, 255);
     }
   }
   return Uint8List.fromList(img.encodeJpg(image, quality: 80));
 }
 
-LinearGradient _cardGradient(RetroFilter filter) {
-  switch (filter.category) {
-    case 'Vintage 120':
-      return const LinearGradient(colors: [Color(0xFF7FB3D5), Color(0xFF2E4053)], begin: Alignment.topLeft, end: Alignment.bottomRight);
-    case 'Inst collection':
-      return const LinearGradient(colors: [Color(0xFFF5CBA7), Color(0xFFA569BD)], begin: Alignment.topLeft, end: Alignment.bottomRight);
-    case 'Digital':
-      return const LinearGradient(colors: [Color(0xFF76D7C4), Color(0xFF1A5276)], begin: Alignment.topLeft, end: Alignment.bottomRight);
-    case 'Video looks':
-      return const LinearGradient(colors: [Color(0xFFEC7063), Color(0xFF641E16)], begin: Alignment.topLeft, end: Alignment.bottomRight);
-    default:
-      return const LinearGradient(colors: [Color(0xFFF0B27A), Color(0xFF7E5109)], begin: Alignment.topLeft, end: Alignment.bottomRight);
-  }
-}
 
-IconData cameraIconForFilter(RetroFilter filter) {
-  switch (filter.category) {
-    case 'Vintage 135':
-      return Icons.photo_camera;
-    case 'Vintage 120':
-      return Icons.camera_roll;
-    case 'Inst collection':
-      return Icons.camera_alt;
-    case 'Digital':
-      return Icons.camera;
-    default:
-      return Icons.videocam;
-  }
-}
+/// New camera icon for a filter, from camera_icons.dart: an original
+/// camera drawing for every filter, not a shared Material icon and not
+/// a copied asset. The strip cards and the camera button both use it.
+Widget _filterIcon(RetroFilter filter, double size) => newCameraIcon(filter, size);
 
 Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, Widget? trailing}) {
   return GestureDetector(
@@ -95,7 +73,7 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
           width: 64,
           height: 64,
           decoration: BoxDecoration(
-            gradient: _cardGradient(filter),
+            color: Colors.black,
             border: Border.all(color: selected ? Colors.amber.shade300 : Colors.white24, width: selected ? 2 : 1),
             borderRadius: BorderRadius.circular(8),
           ),
@@ -103,15 +81,32 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
           child: Stack(
             fit: StackFit.expand,
             children: [
-              if (thumb != null) Image.memory(thumb, fit: BoxFit.cover) else Container(color: Colors.white12),
-              Center(
-                child: Container(
-                  width: 36,
-                  height: 36,
-                  decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
-                  child: Icon(cameraIconForFilter(filter), color: Color(0xFFF2F2F7), size: 22),
+              // Contain, not cover: the full frame shows 1:1, so a sprocket
+              // panorama keeps its bands, a 3D pair keeps both panels, and
+              // an instant photo keeps its white border, instead of being
+              // cropped to a square. The frame itself is the icon, so no
+              // dark circle covers it. Frameless filters keep their icon.
+              if (thumb != null) Image.memory(thumb, fit: BoxFit.contain) else Container(color: Colors.white12),
+              if (filter.frame == FrameKind.none)
+                Center(
+                  child: Container(
+                    width: 40,
+                    height: 40,
+                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
+                    child: _filterIcon(filter, 28),
+                  ),
+                )
+              else
+                Positioned(
+                  top: 2,
+                  right: 2,
+                  child: Container(
+                    width: 30,
+                    height: 30,
+                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
+                    child: Center(child: _filterIcon(filter, 24)),
+                  ),
                 ),
-              ),
               if (trailing != null) Positioned(top: 2, right: 2, child: trailing),
             ],
           ),
@@ -183,6 +178,7 @@ class _PickerPageState extends State<PickerPage> {
         ],
       ),
       body: ListView(
+                  physics: const BouncingScrollPhysics(),
         children: [
           const Padding(
             padding: EdgeInsets.all(16),
@@ -231,11 +227,12 @@ class ViewfinderPage extends StatefulWidget {
   State<ViewfinderPage> createState() => _ViewfinderPageState();
 }
 
-class _ViewfinderPageState extends State<ViewfinderPage> {
+class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStateMixin {
   late RetroFilter _filter = widget.filter;
   bool _videoMode = false;
   bool _showStrip = false;
-  double _shutterScale = 1.0;
+  late final AnimationController _menuController;
+  late final AnimationController _shutterController;
   final ScrollController _stripController = ScrollController();
   bool _showStylePad = false;
   bool _showMenu = false;
@@ -266,6 +263,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
   @override
   void initState() {
     super.initState();
+    _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 500));
+    _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
     final sample = _samplePhotoBytes();
     for (final f in RetroFilter.values) {
@@ -313,9 +312,28 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
 
   @override
   void dispose() {
+    _menuController.dispose();
+    _shutterController.dispose();
     _controller?.dispose();
     _stripController.dispose();
     super.dispose();
+  }
+
+  void _setMenu(bool open) {
+    setState(() => _showMenu = open);
+    if (MediaQuery.of(context).disableAnimations) {
+      _menuController.value = open ? 1 : 0;
+    } else {
+      animateWithSpring(_menuController, open ? 1 : 0, sheetSpring);
+    }
+  }
+
+  void _springShutter(double target, SpringDescription spring) {
+    if (MediaQuery.of(context).disableAnimations) {
+      _shutterController.value = target;
+    } else {
+      animateWithSpring(_shutterController, target, spring);
+    }
   }
 
   Future<void> _capture() async {
@@ -384,7 +402,6 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
     });
   }
 
-  IconData _cameraIconFor(RetroFilter f) => cameraIconForFilter(f);
 
   Widget _menuItem(String label, IconData icon, VoidCallback onTap, {bool active = false, double width = 106}) {
     return GestureDetector(
@@ -419,6 +436,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
 
   @override
   Widget build(BuildContext context) {
+    final reduceMotion = MediaQuery.of(context).disableAnimations;
     final controller = _controller;
     final aspect = _aspects[_aspectIndex];
     final tone = (_exposure.abs() * 100).round().toString().padLeft(2, '0');
@@ -454,7 +472,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                         ),
                         Align(
                           alignment: Alignment.centerRight,
-                          child: IconButton(tooltip: 'Controls', icon: Icon(Icons.grid_on, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: () => setState(() => _showMenu = !_showMenu)),
+                          child: IconButton(tooltip: 'Controls', icon: Icon(Icons.grid_on, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: () => _setMenu(!_showMenu)),
                         ),
                       ],
                     ),
@@ -484,17 +502,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                             fit: StackFit.expand,
                             children: [
                             if (widget.testPreview != null)
-                              widget.testPreview!
+                              ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: widget.testPreview!)
                             else if (_error != null)
                               Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)))
                             else if (controller != null && controller.value.isInitialized)
-                              CameraPreview(controller)
+                              ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: CameraPreview(controller))
                             else
                               const Center(child: CircularProgressIndicator()),
-                            if (_temp != 0)
-                              Container(color: _temp > 0 ? Colors.amber.withValues(alpha: _temp * 0.10) : Colors.blue.withValues(alpha: -_temp * 0.10)),
-                            if (_exposure != 0)
-                              Container(color: _exposure > 0 ? Color(0xFFF2F2F7).withValues(alpha: _exposure * 0.08) : Colors.black.withValues(alpha: -_exposure * 0.08)),
                             if (_grid) const _GridOverlay(),
                             if (_countdown > 0)
                               Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.w500))),
@@ -545,12 +559,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                   ),
                 ),
                 AnimatedSwitcher(
-                  duration: const Duration(milliseconds: 400),
-                  switchInCurve: Curves.easeOutCubic,
-                  switchOutCurve: Curves.easeInCubic,
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 400),
+                  switchInCurve: sheetCurve,
+                  switchOutCurve: sheetCurve,
                   transitionBuilder: (child, animation) => FadeTransition(
                     opacity: animation,
-                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(CurvedAnimation(parent: animation, curve: Curves.easeOutCubic)), child: child),
+                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(CurvedAnimation(parent: animation, curve: sheetCurve)), child: child),
                   ),
                   child: bottomMode == 'styles'
                       ? Column(
@@ -635,13 +649,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                                   GestureDetector(onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())), onLongPress: _importPhoto, child: SizedBox(width: 64, child: Center(child: Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: 0.85))))),
                                   GestureDetector(
                                     onTap: _capture,
-                                    onTapDown: (_) => setState(() => _shutterScale = 0.92),
-                                    onTapUp: (_) => setState(() => _shutterScale = 1.0),
-                                    onTapCancel: () => setState(() => _shutterScale = 1.0),
-                                    child: AnimatedScale(
-                                      scale: _shutterScale,
-                                      duration: const Duration(milliseconds: 250),
-                                      curve: Curves.easeOutBack,
+                                    onTapDown: (_) => _springShutter(0.92, buttonSpring),
+                                    onTapUp: (_) => _springShutter(1.0, popSpring),
+                                    onTapCancel: () => _springShutter(1.0, popSpring),
+                                    child: AnimatedBuilder(
+                                      animation: _shutterController,
+                                      builder: (context, shutterChild) => Transform.scale(scale: _shutterController.value, child: shutterChild),
                                       child: Container(
                                         width: 76,
                                         height: 76,
@@ -669,10 +682,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                                         mainAxisSize: MainAxisSize.min,
                                         children: [
                                           AnimatedSwitcher(
-                                            duration: const Duration(milliseconds: 300),
-                                            switchInCurve: Curves.easeOutCubic,
+                                            duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
+                                            switchInCurve: popCurve,
                                             transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: ScaleTransition(scale: animation, child: child)),
-                                            child: Icon(_cameraIconFor(_filter), key: ValueKey<RetroFilter>(_filter), size: 32, color: Color(0xFFF2F2F7).withValues(alpha: 0.85)),
+                                            child: SizedBox(key: ValueKey<RetroFilter>(_filter), width: 36, height: 36, child: _filterIcon(_filter, 36)),
                                           ),
                                           SizedBox(
                                             width: 64,
@@ -704,8 +717,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                             ),
                 ),
                 AnimatedSize(
-                  duration: const Duration(milliseconds: 400),
-                  curve: Curves.easeOutCubic,
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 400),
+                  curve: sheetCurve,
                   child: _showStrip
                       ? Column(
                           children: [
@@ -749,20 +762,23 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                 const SizedBox(height: 8),
               ],
             ),
-            if (_showMenu)
-              Positioned.fill(
-                child: GestureDetector(onTap: () => setState(() => _showMenu = false), child: Container(color: Colors.transparent)),
-              ),
-            AnimatedSlide(
-              duration: const Duration(milliseconds: 450),
-              curve: Curves.easeOutCubic,
-              offset: _showMenu ? Offset.zero : const Offset(0, 1),
-              child: AnimatedOpacity(
-                duration: const Duration(milliseconds: 400),
-                opacity: _showMenu ? 1.0 : 0.0,
-                child: Align(
-                  alignment: Alignment.bottomCenter,
-                  child: Padding(
+            AnimatedBuilder(
+              animation: _menuController,
+              builder: (context, _) {
+                final menuValue = _menuController.value;
+                return Stack(
+                  children: [
+                    if (menuValue > 0.01)
+                      Positioned.fill(
+                        child: GestureDetector(onTap: () => _setMenu(false), child: Container(color: Colors.transparent)),
+                      ),
+                    Align(
+                      alignment: Alignment.bottomCenter,
+                      child: Transform.translate(
+                        offset: Offset(0, (1 - menuValue) * 400),
+                        child: Opacity(
+                          opacity: menuValue,
+                          child: Padding(
                     padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
                     child: ClipRRect(
                     borderRadius: BorderRadius.circular(36),
@@ -798,17 +814,21 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                             Row(
                               mainAxisAlignment: MainAxisAlignment.spaceBetween,
                               children: [
-                                _menuItem('EXPOSURE', Icons.exposure, () => setState(() {
-                                  _showExposure = !_showExposure;
-                                  if (_showExposure) _showStylePad = false;
-                                  _showMenu = false;
-                                })),
+                                _menuItem('EXPOSURE', Icons.exposure, () {
+                                  setState(() {
+                                    _showExposure = !_showExposure;
+                                    if (_showExposure) _showStylePad = false;
+                                  });
+                                  _setMenu(false);
+                                }),
                                 GestureDetector(
-                                  onTap: () => setState(() {
-                                    _showStylePad = !_showStylePad;
-                                    if (_showStylePad) _showExposure = false;
-                                    _showMenu = false;
-                                  }),
+                                  onTap: () {
+                                    setState(() {
+                                      _showStylePad = !_showStylePad;
+                                      if (_showStylePad) _showExposure = false;
+                                    });
+                                    _setMenu(false);
+                                  },
                                   child: SizedBox(
                                     width: 106,
                                     child: Column(
@@ -849,6 +869,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
               ),
             ),
           ),
+          ],
+        );
+        },
+      ),
           ],
         ),
       ),
@@ -955,6 +979,14 @@ class _DarkroomPageState extends State<DarkroomPage> {
   late double _tintAdjust = widget.tintAdjust;
   bool _starburst = false;
   Uint8List? _shown;
+  // Live preview uses a downscaled copy, so every slider, chip, or switch
+  // change processes about 1 megapixel instead of a full phone photo.
+  // Save always processes the full-resolution original, so saved quality
+  // is unchanged.
+  Uint8List? _previewBytes;
+  Uint8List? _previewDoubleBytes;
+  bool _processing = false;
+  bool _dirty = false;
   bool _dateStamp = false;
   Uint8List? _doubleBytes;
   bool _lightLeak = false;
@@ -969,54 +1001,120 @@ class _DarkroomPageState extends State<DarkroomPage> {
   @override
   void initState() {
     super.initState();
-    _reprocess();
+    _preparePreview();
+  }
+
+  Uint8List _downscaleForPreview(Uint8List bytes) {
+    try {
+      final decoded = img.decodeImage(bytes);
+      if (decoded == null || decoded.width <= 1080) return bytes;
+      final resized = img.copyResize(decoded, width: 1080);
+      return Uint8List.fromList(img.encodeJpg(resized, quality: 85));
+    } catch (_) {
+      return bytes;
+    }
+  }
+
+  Future<void> _preparePreview() async {
+    final preview = await Future<Uint8List>(() => _downscaleForPreview(widget.originalBytes));
+    if (!mounted) return;
+    setState(() => _previewBytes = preview);
+    await _reprocess();
   }
 
   Future<void> _reprocess() async {
-    setState(() => _busy = true);
-    final out = await Future<Uint8List>(() => processPhotoBytes(
-          widget.originalBytes,
-          _filter,
-          dateStamp: _dateStamp,
-          dateText: todayStamp(DateTime.now()),
-          doubleExposureBytes: _doubleBytes,
-          tempAdjust: widget.tempAdjust,
-          tintAdjust: _tintAdjust,
-          exposureAdjust: widget.exposureAdjust,
-          saturationAdjust: widget.saturationAdjust,
-          lutIntensity: _lutIntensity,
-          fisheye: _fisheye,
-          lightLeak: _lightLeak,
-          dust: _dust,
-          prism: _prism,
-          colorFlash: _colorFlash,
-          nd: _nd,
-          beauty: _beauty,
-          starburst: _starburst,
-        ));
-    if (mounted) {
-      setState(() {
-        _shown = out;
-        _busy = false;
-      });
+    // Coalesce rapid slider changes: if a process is already running, run
+    // once more afterwards with the latest values instead of stacking
+    // several full processes behind each other.
+    if (_processing) {
+      _dirty = true;
+      return;
+    }
+    _processing = true;
+    if (mounted) setState(() => _busy = true);
+    try {
+      do {
+        _dirty = false;
+        final source = _previewBytes ?? widget.originalBytes;
+        final doubleSource = _previewDoubleBytes ?? _doubleBytes;
+        final out = await Future<Uint8List>(() => processPhotoBytes(
+              source,
+              _filter,
+              dateStamp: _dateStamp,
+              dateText: todayStamp(DateTime.now()),
+              doubleExposureBytes: doubleSource,
+              tempAdjust: widget.tempAdjust,
+              tintAdjust: _tintAdjust,
+              exposureAdjust: widget.exposureAdjust,
+              saturationAdjust: widget.saturationAdjust,
+              lutIntensity: _lutIntensity,
+              fisheye: _fisheye,
+              lightLeak: _lightLeak,
+              dust: _dust,
+              prism: _prism,
+              colorFlash: _colorFlash,
+              nd: _nd,
+              beauty: _beauty,
+              starburst: _starburst,
+            ));
+        if (mounted) setState(() => _shown = out);
+      } while (_dirty && mounted);
+    } finally {
+      _processing = false;
+      if (mounted) setState(() => _busy = false);
     }
   }
 
   Future<void> _pickDouble() async {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null) return;
-    _doubleBytes = await picked.readAsBytes();
+    final bytes = await picked.readAsBytes();
+    final preview = await Future<Uint8List>(() => _downscaleForPreview(bytes));
+    if (!mounted) return;
+    setState(() {
+      _doubleBytes = bytes;
+      _previewDoubleBytes = preview;
+    });
     await _reprocess();
   }
 
   Future<void> _save() async {
-    final bytes = _shown;
-    if (bytes == null) return;
-    final dir = await _galleryDir();
-    final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
-    await File('${dir.path}/$name').writeAsBytes(bytes);
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved to Album')));
+    // Always save the full-resolution original with the current settings,
+    // never the downscaled preview shown on screen.
+    if (mounted) setState(() => _busy = true);
+    try {
+      final bytes = await Future<Uint8List>(() => processPhotoBytes(
+            widget.originalBytes,
+            _filter,
+            dateStamp: _dateStamp,
+            dateText: todayStamp(DateTime.now()),
+            doubleExposureBytes: _doubleBytes,
+            tempAdjust: widget.tempAdjust,
+            tintAdjust: _tintAdjust,
+            exposureAdjust: widget.exposureAdjust,
+            saturationAdjust: widget.saturationAdjust,
+            lutIntensity: _lutIntensity,
+            fisheye: _fisheye,
+            lightLeak: _lightLeak,
+            dust: _dust,
+            prism: _prism,
+            colorFlash: _colorFlash,
+            nd: _nd,
+            beauty: _beauty,
+            starburst: _starburst,
+          ));
+      final dir = await _galleryDir();
+      final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await File('${dir.path}/$name').writeAsBytes(bytes);
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved to Album')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
   }
 
@@ -1042,9 +1140,20 @@ class _DarkroomPageState extends State<DarkroomPage> {
         children: [
           Expanded(
             child: Center(
-              child: _busy || _shown == null
+              child: _shown == null
                   ? const CircularProgressIndicator()
-                  : Image.memory(_shown!, fit: BoxFit.contain),
+                  : Stack(
+                      fit: StackFit.expand,
+                      children: [
+                        Image.memory(_shown!, fit: BoxFit.contain),
+                        if (_busy)
+                          const Positioned(
+                            top: 8,
+                            right: 8,
+                            child: SizedBox(width: 24, height: 24, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white)),
+                          ),
+                      ],
+                    ),
             ),
           ),
           Padding(
@@ -1080,6 +1189,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
           SizedBox(
             height: 44,
             child: ListView(
+                  physics: const BouncingScrollPhysics(),
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: RetroFilter.values.map((f) {
@@ -1102,6 +1212,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
           ),
           Expanded(
             child: ListView(
+                  physics: const BouncingScrollPhysics(),
               children: [
                 _effectSwitch('Date stamp', _dateStamp, (v) => setState(() => _dateStamp = v)),
                 _effectSwitch('Light leak', _lightLeak, (v) => setState(() => _lightLeak = v)),
@@ -1115,7 +1226,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
                 if (_doubleBytes != null)
                   TextButton(
                     onPressed: () {
-                      setState(() => _doubleBytes = null);
+                      setState(() {
+                        _doubleBytes = null;
+                        _previewDoubleBytes = null;
+                      });
                       _reprocess();
                     },
                     child: const Text('Remove double exposure'),
@@ -1141,6 +1255,7 @@ class WhatsNewPage extends StatelessWidget {
     return Scaffold(
       appBar: AppBar(title: const Text('What is new'), backgroundColor: Colors.black),
       body: ListView(
+                  physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
           ListTile(title: Text('v3 - Derived from the full IPA inventory'), subtitle: Text('39 filters, Collage, and this changelog screen. No assets or code were taken from the IPA.')),
@@ -1209,6 +1324,7 @@ class _CollagePageState extends State<CollagePage> {
               ),
               Expanded(
                 child: GridView.builder(
+                  physics: const BouncingScrollPhysics(),
                   padding: const EdgeInsets.all(8),
                   gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, crossAxisSpacing: 4, mainAxisSpacing: 4),
                   itemCount: files.length,
@@ -1279,6 +1395,7 @@ class _AlbumPageState extends State<AlbumPage> {
             return const Center(child: Text('No saved photos yet.\nTake one from a camera.', textAlign: TextAlign.center));
           }
           return GridView.builder(
+                  physics: const BouncingScrollPhysics(),
             padding: const EdgeInsets.all(8),
             gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, crossAxisSpacing: 4, mainAxisSpacing: 4),
             itemCount: files.length,
