@@ -1,0 +1,23 @@
+name: retrocam
+description: "Darren Labs Retro Cam - an original vintage camera for Android. Own code, own filters, no copied brand, assets, or proprietary code."
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.13.5
+
+dependencies:
+  flutter:
+    sdk: flutter
+  camera: ^0.11.2
+  image: ^4.5.4
+  image_picker: ^1.2.0
+  path_provider: ^2.1.5
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^6.0.0
+
+flutter:
+  uses-material-design: true

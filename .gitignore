@@ -1,0 +1,8 @@
+ipa/
+app/build/
+app/.dart_tool/
+*.apk
+*.ipa
+*.keystore
+*.jks
+local.properties

@@ -1,0 +1,729 @@
+import 'dart:math' as math;
+import 'dart:typed_data';
+
+import 'package:image/image.dart' as img;
+
+/// Original vintage looks. Descriptive names only, grouped the way
+/// a vintage camera picker groups them. No other product's names,
+/// artwork, textures, or LUTs are used here.
+enum RetroFilter {
+  // Vintage 135
+  slide35,
+  sprocketPanorama,
+  classicSLR,
+  pointShoot35,
+  premiumCompact,
+  classicRangefinder,
+  expRangefinder,
+  funDisposable,
+  halfFrame,
+  simpleDisposable,
+  threeD,
+  golfLens,
+  streetCompact,
+  everydayCompact,
+  sharpCompact,
+  // Vintage 120
+  toyMedium,
+  squareSLR88,
+  mediumSLR67,
+  twinLensClassic,
+  // Inst collection
+  instantMini,
+  instantSquare,
+  instantNeo,
+  // Digital
+  ccd2000,
+  ccdTeal,
+  earlyCompact,
+  y2kSparkle,
+  // Video looks, as photo presets in v2
+  vhsLook,
+  eightMm,
+  dcrLook,
+  sixteenMm,
+  slideHolder,
+  cinemaKino,
+  classicSlide,
+  instantClassic,
+  vintageInstant,
+  crossProcess,
+  monoClassic,
+  monoContrast,
+  falseInfrared,
+}
+
+extension RetroFilterInfo on RetroFilter {
+  String get category {
+    switch (this) {
+      case RetroFilter.slide35:
+      case RetroFilter.sprocketPanorama:
+      case RetroFilter.classicSLR:
+      case RetroFilter.pointShoot35:
+      case RetroFilter.premiumCompact:
+      case RetroFilter.classicRangefinder:
+      case RetroFilter.expRangefinder:
+      case RetroFilter.funDisposable:
+      case RetroFilter.halfFrame:
+      case RetroFilter.simpleDisposable:
+      case RetroFilter.threeD:
+      case RetroFilter.golfLens:
+      case RetroFilter.streetCompact:
+      case RetroFilter.everydayCompact:
+      case RetroFilter.sharpCompact:
+      case RetroFilter.slideHolder:
+      case RetroFilter.classicSlide:
+      case RetroFilter.crossProcess:
+        return 'Vintage 135';
+      case RetroFilter.toyMedium:
+      case RetroFilter.squareSLR88:
+      case RetroFilter.mediumSLR67:
+      case RetroFilter.twinLensClassic:
+        return 'Vintage 120';
+      case RetroFilter.instantMini:
+      case RetroFilter.instantSquare:
+      case RetroFilter.instantNeo:
+      case RetroFilter.instantClassic:
+      case RetroFilter.vintageInstant:
+        return 'Inst collection';
+      case RetroFilter.ccd2000:
+      case RetroFilter.ccdTeal:
+      case RetroFilter.earlyCompact:
+      case RetroFilter.y2kSparkle:
+      case RetroFilter.monoClassic:
+      case RetroFilter.monoContrast:
+      case RetroFilter.falseInfrared:
+        return 'Digital';
+      case RetroFilter.vhsLook:
+      case RetroFilter.eightMm:
+      case RetroFilter.dcrLook:
+      case RetroFilter.sixteenMm:
+      case RetroFilter.cinemaKino:
+        return 'Video looks';
+    }
+  }
+
+  String get label {
+    switch (this) {
+      case RetroFilter.slide35:
+        return 'Slide 35';
+      case RetroFilter.sprocketPanorama:
+        return 'Sprocket Panorama';
+      case RetroFilter.classicSLR:
+        return 'Classic SLR';
+      case RetroFilter.pointShoot35:
+        return 'Point and Shoot 35';
+      case RetroFilter.premiumCompact:
+        return 'Premium Compact';
+      case RetroFilter.classicRangefinder:
+        return 'Classic Rangefinder';
+      case RetroFilter.expRangefinder:
+        return 'Exp Rangefinder';
+      case RetroFilter.funDisposable:
+        return 'Fun Disposable';
+      case RetroFilter.halfFrame:
+        return 'Half Frame';
+      case RetroFilter.simpleDisposable:
+        return 'Simple Disposable';
+      case RetroFilter.threeD:
+        return '3D Four Lens';
+      case RetroFilter.golfLens:
+        return 'Golf Multi Lens';
+      case RetroFilter.streetCompact:
+        return 'Street Compact';
+      case RetroFilter.everydayCompact:
+        return 'Everyday Compact';
+      case RetroFilter.sharpCompact:
+        return 'Sharp Compact';
+      case RetroFilter.toyMedium:
+        return 'Toy Medium Format';
+      case RetroFilter.squareSLR88:
+        return 'Square SLR 88';
+      case RetroFilter.mediumSLR67:
+        return 'Medium SLR 67';
+      case RetroFilter.twinLensClassic:
+        return 'Twin Lens Classic';
+      case RetroFilter.instantMini:
+        return 'Instant Mini';
+      case RetroFilter.instantSquare:
+        return 'Instant Square';
+      case RetroFilter.instantNeo:
+        return 'Instant Neo Classic';
+      case RetroFilter.ccd2000:
+        return 'CCD 2000';
+      case RetroFilter.ccdTeal:
+        return 'CCD Teal Street';
+      case RetroFilter.earlyCompact:
+        return 'Early Digital Compact';
+      case RetroFilter.y2kSparkle:
+        return 'Y2K Sparkle';
+      case RetroFilter.vhsLook:
+        return 'VHS Tape';
+      case RetroFilter.eightMm:
+        return '8mm Film';
+      case RetroFilter.dcrLook:
+        return 'DCR Camcorder';
+      case RetroFilter.sixteenMm:
+        return '16mm Film';
+      case RetroFilter.slideHolder:
+        return 'Slide Holder';
+      case RetroFilter.cinemaKino:
+        return 'Cinema Kino';
+      case RetroFilter.classicSlide:
+        return 'Classic Slide';
+      case RetroFilter.instantClassic:
+        return 'Instant Classic';
+      case RetroFilter.vintageInstant:
+        return 'Vintage Instant';
+      case RetroFilter.crossProcess:
+        return 'Cross Process';
+      case RetroFilter.monoClassic:
+        return 'Mono Classic';
+      case RetroFilter.monoContrast:
+        return 'Mono Contrast';
+      case RetroFilter.falseInfrared:
+        return 'False Infrared';
+    }
+  }
+
+  String get hint {
+    switch (this) {
+      case RetroFilter.slide35:
+        return 'Cool, faded slide blacks';
+      case RetroFilter.sprocketPanorama:
+        return 'Wide panorama, sprocket bands';
+      case RetroFilter.classicSLR:
+        return 'Warm, gentle grain';
+      case RetroFilter.pointShoot35:
+        return 'Soft, near natural colour';
+      case RetroFilter.premiumCompact:
+        return 'Sharp, clean premium look';
+      case RetroFilter.classicRangefinder:
+        return 'Warm street rangefinder';
+      case RetroFilter.expRangefinder:
+        return 'Sharp classic rangefinder';
+      case RetroFilter.funDisposable:
+        return 'Bright, simple disposable';
+      case RetroFilter.halfFrame:
+        return 'Half frame, black divider';
+      case RetroFilter.simpleDisposable:
+        return 'Everyday disposable, date stamp';
+      case RetroFilter.threeD:
+        return 'Side by side 3D pair';
+      case RetroFilter.golfLens:
+        return 'Four panel multi lens grid';
+      case RetroFilter.streetCompact:
+        return 'Soft teal street compact';
+      case RetroFilter.everydayCompact:
+        return 'Casual everyday compact';
+      case RetroFilter.sharpCompact:
+        return 'Sharp premium compact';
+      case RetroFilter.toyMedium:
+        return 'Heavy vignette, lo-fi medium';
+      case RetroFilter.squareSLR88:
+        return 'Square, moody medium format';
+      case RetroFilter.mediumSLR67:
+        return 'Large negative portrait look';
+      case RetroFilter.twinLensClassic:
+        return 'Soft twin lens classic';
+      case RetroFilter.instantMini:
+        return 'Warm instant, white border';
+      case RetroFilter.instantSquare:
+        return 'Square instant, white border';
+      case RetroFilter.instantNeo:
+        return 'Neo instant, warm and soft';
+      case RetroFilter.ccd2000:
+        return 'Crisp, cool CCD contrast';
+      case RetroFilter.ccdTeal:
+        return 'Cool teal CCD street';
+      case RetroFilter.earlyCompact:
+        return 'Crunchy early digital';
+      case RetroFilter.y2kSparkle:
+        return 'Bright pastel Y2K sparkle';
+      case RetroFilter.vhsLook:
+        return 'VHS tracking, muted colour';
+      case RetroFilter.eightMm:
+        return 'Warm, grainy 8mm film';
+      case RetroFilter.dcrLook:
+        return 'Camcorder video look';
+      case RetroFilter.sixteenMm:
+        return 'Rich 16mm film grain';
+      case RetroFilter.slideHolder:
+        return 'Slide holder, cool and clean';
+      case RetroFilter.cinemaKino:
+        return 'Cinematic, rich grain';
+      case RetroFilter.classicSlide:
+        return 'Classic slide, soft fade';
+      case RetroFilter.instantClassic:
+        return 'Classic instant, warm border';
+      case RetroFilter.vintageInstant:
+        return 'Vintage instant, milky blacks';
+      case RetroFilter.crossProcess:
+        return 'Green shadows, blown highlights';
+      case RetroFilter.monoClassic:
+        return 'Classic black and white';
+      case RetroFilter.monoContrast:
+        return 'High contrast black and white';
+      case RetroFilter.falseInfrared:
+        return 'False colour infrared feel';
+    }
+  }
+}
+
+enum FrameKind { none, instant, slide, sprocket, half, threeD, golf, squareInstant }
+
+class _Params {
+  const _Params({
+    required this.temp,
+    required this.saturation,
+    required this.contrast,
+    required this.brightness,
+    required this.fade,
+    required this.grain,
+    required this.vignette,
+    this.frame = FrameKind.none,
+  });
+  final double temp;
+  final double saturation;
+  final double contrast;
+  final double brightness;
+  final double fade;
+  final double grain;
+  final double vignette;
+  final FrameKind frame;
+}
+
+const Map<RetroFilter, _Params> _params = {
+  RetroFilter.slide35: _Params(temp: -0.30, saturation: 0.82, contrast: 0.98, brightness: 0, fade: 0.14, grain: 7, vignette: 0.22, frame: FrameKind.slide),
+  RetroFilter.sprocketPanorama: _Params(temp: 0.20, saturation: 0.95, contrast: 1.05, brightness: 0, fade: 0.05, grain: 11, vignette: 0.25, frame: FrameKind.sprocket),
+  RetroFilter.classicSLR: _Params(temp: 0.35, saturation: 0.95, contrast: 1.08, brightness: 2, fade: 0.04, grain: 10, vignette: 0.28),
+  RetroFilter.pointShoot35: _Params(temp: 0.10, saturation: 0.98, contrast: 1.02, brightness: 1, fade: 0.03, grain: 6, vignette: 0.20),
+  RetroFilter.premiumCompact: _Params(temp: 0.05, saturation: 1.00, contrast: 1.12, brightness: 0, fade: 0.02, grain: 4, vignette: 0.18),
+  RetroFilter.classicRangefinder: _Params(temp: 0.45, saturation: 0.92, contrast: 1.05, brightness: 2, fade: 0.05, grain: 9, vignette: 0.30),
+  RetroFilter.expRangefinder: _Params(temp: 0.15, saturation: 0.95, contrast: 1.10, brightness: 0, fade: 0.03, grain: 7, vignette: 0.22),
+  RetroFilter.funDisposable: _Params(temp: 0.25, saturation: 1.08, contrast: 1.05, brightness: 6, fade: 0.03, grain: 14, vignette: 0.30),
+  RetroFilter.halfFrame: _Params(temp: 0.20, saturation: 0.95, contrast: 1.05, brightness: 0, fade: 0.04, grain: 9, vignette: 0.25, frame: FrameKind.half),
+  RetroFilter.simpleDisposable: _Params(temp: 0.10, saturation: 0.92, contrast: 1.10, brightness: 10, fade: 0.03, grain: 18, vignette: 0.30),
+  RetroFilter.threeD: _Params(temp: 0.15, saturation: 0.95, contrast: 1.05, brightness: 0, fade: 0.04, grain: 8, vignette: 0.25, frame: FrameKind.threeD),
+  RetroFilter.golfLens: _Params(temp: 0.15, saturation: 0.95, contrast: 1.05, brightness: 0, fade: 0.04, grain: 10, vignette: 0.25, frame: FrameKind.golf),
+  RetroFilter.streetCompact: _Params(temp: -0.20, saturation: 0.88, contrast: 1.05, brightness: 0, fade: 0.06, grain: 6, vignette: 0.22),
+  RetroFilter.everydayCompact: _Params(temp: 0.05, saturation: 0.97, contrast: 1.00, brightness: 0, fade: 0.03, grain: 7, vignette: 0.20),
+  RetroFilter.sharpCompact: _Params(temp: 0.0, saturation: 1.00, contrast: 1.15, brightness: 0, fade: 0.02, grain: 5, vignette: 0.18),
+  RetroFilter.toyMedium: _Params(temp: 0.15, saturation: 0.78, contrast: 0.92, brightness: 0, fade: 0.08, grain: 9, vignette: 0.62),
+  RetroFilter.squareSLR88: _Params(temp: 0.10, saturation: 0.90, contrast: 1.05, brightness: 0, fade: 0.07, grain: 8, vignette: 0.35),
+  RetroFilter.mediumSLR67: _Params(temp: 0.20, saturation: 0.95, contrast: 1.08, brightness: 1, fade: 0.04, grain: 7, vignette: 0.30),
+  RetroFilter.twinLensClassic: _Params(temp: 0.25, saturation: 0.88, contrast: 0.95, brightness: 1, fade: 0.08, grain: 9, vignette: 0.40),
+  RetroFilter.instantMini: _Params(temp: 0.45, saturation: 0.90, contrast: 1.02, brightness: 4, fade: 0.06, grain: 8, vignette: 0.42, frame: FrameKind.instant),
+  RetroFilter.instantSquare: _Params(temp: 0.40, saturation: 0.90, contrast: 1.00, brightness: 3, fade: 0.07, grain: 8, vignette: 0.40, frame: FrameKind.squareInstant),
+  RetroFilter.instantNeo: _Params(temp: 0.40, saturation: 0.92, contrast: 1.02, brightness: 3, fade: 0.05, grain: 7, vignette: 0.38, frame: FrameKind.instant),
+  RetroFilter.ccd2000: _Params(temp: -0.15, saturation: 1.02, contrast: 1.18, brightness: 0, fade: 0.02, grain: 5, vignette: 0.18),
+  RetroFilter.ccdTeal: _Params(temp: -0.35, saturation: 0.92, contrast: 1.08, brightness: 0, fade: 0.05, grain: 6, vignette: 0.22),
+  RetroFilter.earlyCompact: _Params(temp: -0.10, saturation: 0.95, contrast: 1.12, brightness: 2, fade: 0.03, grain: 12, vignette: 0.20),
+  RetroFilter.y2kSparkle: _Params(temp: 0.20, saturation: 1.05, contrast: 1.00, brightness: 8, fade: 0.06, grain: 6, vignette: 0.20),
+  RetroFilter.vhsLook: _Params(temp: 0.05, saturation: 0.80, contrast: 0.95, brightness: 0, fade: 0.10, grain: 14, vignette: 0.25),
+  RetroFilter.eightMm: _Params(temp: 0.30, saturation: 0.90, contrast: 1.02, brightness: 0, fade: 0.08, grain: 16, vignette: 0.45),
+  RetroFilter.dcrLook: _Params(temp: -0.05, saturation: 0.92, contrast: 1.05, brightness: 2, fade: 0.04, grain: 10, vignette: 0.25),
+  RetroFilter.sixteenMm: _Params(temp: 0.20, saturation: 0.95, contrast: 1.08, brightness: 0, fade: 0.05, grain: 13, vignette: 0.35),
+  RetroFilter.slideHolder: _Params(temp: -0.20, saturation: 0.85, contrast: 1.00, brightness: 0, fade: 0.12, grain: 6, vignette: 0.25, frame: FrameKind.slide),
+  RetroFilter.cinemaKino: _Params(temp: 0.25, saturation: 0.90, contrast: 1.10, brightness: 0, fade: 0.06, grain: 12, vignette: 0.35),
+  RetroFilter.classicSlide: _Params(temp: 0.0, saturation: 0.95, contrast: 1.05, brightness: 0, fade: 0.10, grain: 7, vignette: 0.25, frame: FrameKind.slide),
+  RetroFilter.instantClassic: _Params(temp: 0.45, saturation: 0.92, contrast: 1.02, brightness: 3, fade: 0.05, grain: 8, vignette: 0.40, frame: FrameKind.instant),
+  RetroFilter.vintageInstant: _Params(temp: 0.35, saturation: 0.85, contrast: 0.98, brightness: 0, fade: 0.10, grain: 10, vignette: 0.45, frame: FrameKind.instant),
+  RetroFilter.crossProcess: _Params(temp: -0.10, saturation: 1.10, contrast: 1.15, brightness: 4, fade: 0.03, grain: 9, vignette: 0.25),
+  RetroFilter.monoClassic: _Params(temp: 0.0, saturation: 0.0, contrast: 1.05, brightness: 0, fade: 0.04, grain: 8, vignette: 0.25),
+  RetroFilter.monoContrast: _Params(temp: 0.0, saturation: 0.0, contrast: 1.25, brightness: 0, fade: 0.02, grain: 6, vignette: 0.25),
+  RetroFilter.falseInfrared: _Params(temp: -0.50, saturation: 1.30, contrast: 1.10, brightness: 0, fade: 0.04, grain: 8, vignette: 0.25),
+};
+
+double _clamp255(double v) => v < 0 ? 0 : (v > 255 ? 255 : v);
+
+double _grainNoise(int x, int y, int seed) {
+  var h = (x * 374761393 + y * 668265263 + seed * 974634) & 0x7fffffff;
+  h = (h ^ (h >> 13)) & 0x7fffffff;
+  h = (h * 1274126177) & 0x7fffffff;
+  return ((h % 1000) / 1000.0 - 0.5) * 2.0;
+}
+
+img.Image _colourPass(
+  img.Image src,
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+}) {
+  final p = _params[filter]!;
+  final temp = p.temp + tempAdjust;
+  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
+  final cx = src.width / 2.0;
+  final cy = src.height / 2.0;
+  final maxDist = math.sqrt(cx * cx + cy * cy);
+  for (var y = 0; y < src.height; y++) {
+    for (var x = 0; x < src.width; x++) {
+      final px = src.getPixel(x, y);
+      var r = px.r.toDouble();
+      var g = px.g.toDouble();
+      var b = px.b.toDouble();
+      r += temp * 12;
+      b -= temp * 12;
+      // Tint: positive is magenta, negative is green.
+      g -= tintAdjust * 12;
+      r += tintAdjust * 6;
+      b += tintAdjust * 6;
+      final lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      r = lum + (r - lum) * p.saturation;
+      g = lum + (g - lum) * p.saturation;
+      b = lum + (b - lum) * p.saturation;
+      final bright = p.brightness + exposureAdjust * 20;
+      r = ((r - 128) * p.contrast + 128) + bright;
+      g = ((g - 128) * p.contrast + 128) + bright;
+      b = ((b - 128) * p.contrast + 128) + bright;
+      r = r * (1 - p.fade) + 32 * p.fade;
+      g = g * (1 - p.fade) + 32 * p.fade;
+      b = b * (1 - p.fade) + 32 * p.fade;
+      final dx = (x - cx) / maxDist;
+      final dy = (y - cy) / maxDist;
+      final dist2 = dx * dx + dy * dy;
+      final vig = (1 - p.vignette * dist2 * 2.2).clamp(0.35, 1.0);
+      r *= vig;
+      g *= vig;
+      b *= vig;
+      final noise = _grainNoise(x, y, filter.index + 1) * p.grain;
+      r += noise;
+      g += noise;
+      b += noise;
+      out.setPixelRgba(x, y, _clamp255(r), _clamp255(g), _clamp255(b), 255);
+    }
+  }
+  // VHS scanlines, drawn after colour, before frames.
+  if (filter == RetroFilter.vhsLook) {
+    for (var y = 0; y < out.height; y += 3) {
+      for (var x = 0; x < out.width; x++) {
+        final px = out.getPixel(x, y);
+        out.setPixelRgba(x, y, px.r * 0.88, px.g * 0.88, px.b * 0.88, 255);
+      }
+    }
+  }
+  return out;
+}
+
+img.Image _addWhiteBorder(img.Image src) {
+  final border = (math.min(src.width, src.height) * 0.06).round().clamp(12, 120);
+  final bottom = border * 2;
+  final out = img.Image(width: src.width + border * 2, height: src.height + border + bottom, numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(255, 255, 255));
+  img.compositeImage(out, src, dstX: border, dstY: border);
+  return out;
+}
+
+img.Image _addSlideBorder(img.Image src) {
+  final border = (math.min(src.width, src.height) * 0.03).round().clamp(6, 60);
+  final out = img.Image(width: src.width + border * 2, height: src.height + border * 2, numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(0, 0, 0));
+  img.compositeImage(out, src, dstX: border, dstY: border);
+  return out;
+}
+
+img.Image _addHalfDivider(img.Image src) {
+  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
+  img.compositeImage(out, src, dstX: 0, dstY: 0);
+  final mid = src.width ~/ 2;
+  img.fillRect(out, x1: mid - 2, y1: 0, x2: mid + 2, y2: src.height - 1, color: img.ColorRgb8(0, 0, 0));
+  return out;
+}
+
+img.Image _addThreeD(img.Image src) {
+  const gap = 8;
+  final out = img.Image(width: src.width * 2 + gap, height: src.height, numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(0, 0, 0));
+  img.compositeImage(out, src, dstX: 0, dstY: 0);
+  img.compositeImage(out, src, dstX: src.width + gap, dstY: 0);
+  return out;
+}
+
+img.Image _addGolfGrid(img.Image src) {
+  final pw = src.width ~/ 2;
+  final ph = src.height ~/ 2;
+  final small = img.copyResize(src, width: pw, height: ph);
+  const gap = 6;
+  final out = img.Image(width: pw * 2 + gap, height: ph * 2 + gap, numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(0, 0, 0));
+  img.compositeImage(out, small, dstX: 0, dstY: 0);
+  img.compositeImage(out, small, dstX: pw + gap, dstY: 0);
+  img.compositeImage(out, small, dstX: 0, dstY: ph + gap);
+  img.compositeImage(out, small, dstX: pw + gap, dstY: ph + gap);
+  return out;
+}
+
+img.Image _addSprocket(img.Image src) {
+  // Wide centre crop, then black bands with drawn sprocket holes.
+  final cropH = (src.width * 0.42).round().clamp(10, src.height);
+  final top = (src.height - cropH) ~/ 2;
+  final cropped = img.copyCrop(src, x: 0, y: top, width: src.width, height: cropH);
+  final band = (cropH * 0.28).round().clamp(10, 120);
+  final out = img.Image(width: src.width, height: cropH + band * 2, numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(0, 0, 0));
+  img.compositeImage(out, cropped, dstX: 0, dstY: band);
+  // Holes: white rectangles along both bands, drawn, not copied art.
+  final holeW = (src.width / 14).round().clamp(8, 80);
+  final holeH = (band * 0.55).round();
+  for (var i = 0; i < 12; i++) {
+    final x = 8 + i * (holeW + 10);
+    if (x + holeW >= src.width) break;
+    img.fillRect(out, x1: x, y1: (band - holeH) ~/ 2, x2: x + holeW, y2: (band - holeH) ~/ 2 + holeH, color: img.ColorRgb8(240, 240, 240));
+    img.fillRect(out, x1: x, y1: band + cropH + (band - holeH) ~/ 2, x2: x + holeW, y2: band + cropH + (band - holeH) ~/ 2 + holeH, color: img.ColorRgb8(240, 240, 240));
+  }
+  return out;
+}
+
+img.Image _squareCrop(img.Image src) {
+  final size = math.min(src.width, src.height);
+  final x = (src.width - size) ~/ 2;
+  final y = (src.height - size) ~/ 2;
+  return img.copyCrop(src, x: x, y: y, width: size, height: size);
+}
+
+img.Image _applyFrame(img.Image src, RetroFilter filter, {bool border = true}) {
+  if (!border) return src;
+  final frame = _params[filter]!.frame;
+  switch (frame) {
+    case FrameKind.instant:
+      return _addWhiteBorder(src);
+    case FrameKind.squareInstant:
+      return _addWhiteBorder(_squareCrop(src));
+    case FrameKind.slide:
+      return _addSlideBorder(src);
+    case FrameKind.sprocket:
+      return _addSprocket(src);
+    case FrameKind.half:
+      return _addHalfDivider(src);
+    case FrameKind.threeD:
+      return _addThreeD(src);
+    case FrameKind.golf:
+      return _addGolfGrid(src);
+    case FrameKind.none:
+      return src;
+  }
+}
+
+img.Image applyFilter(
+  img.Image src,
+  RetroFilter filter, {
+  bool dateStamp = false,
+  String? dateText,
+  bool whiteBorder = false,
+  bool border = true,
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+}) {
+  var result = _colourPass(src, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust);
+  if (whiteBorder) {
+    result = _addWhiteBorder(result);
+  } else {
+    result = _applyFrame(result, filter, border: border);
+  }
+  if (dateStamp && dateText != null && dateText.isNotEmpty) {
+    _drawStamp(result, dateText);
+  }
+  return result;
+}
+
+void _drawStamp(img.Image image, String text) {
+  final textWidth = text.length * 14;
+  final sx = math.max(8, image.width - textWidth - 16);
+  final sy = math.max(8, image.height - 40);
+  img.drawString(image, text, font: img.arial24, x: sx, y: sy, color: img.ColorRgb8(255, 200, 60));
+}
+
+img.Image warpFisheye(img.Image src) {
+  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
+  final cx = src.width / 2.0;
+  final cy = src.height / 2.0;
+  final maxR = math.sqrt(cx * cx + cy * cy);
+  for (var y = 0; y < src.height; y++) {
+    for (var x = 0; x < src.width; x++) {
+      final dx = (x - cx) / maxR;
+      final dy = (y - cy) / maxR;
+      final r = math.sqrt(dx * dx + dy * dy);
+      final factor = r == 0 ? 1.0 : (math.tan(r * 1.1) / r);
+      final sx = (cx + dx * factor * maxR).round().clamp(0, src.width - 1);
+      final sy = (cy + dy * factor * maxR).round().clamp(0, src.height - 1);
+      final px = src.getPixel(sx, sy);
+      out.setPixelRgba(x, y, px.r, px.g, px.b, 255);
+    }
+  }
+  return out;
+}
+
+img.Image applyPostEffects(
+  img.Image src, {
+  bool lightLeak = false,
+  bool dust = false,
+  bool prism = false,
+  bool colorFlash = false,
+  bool nd = false,
+  bool beauty = false,
+}) {
+  var image = src;
+  if (beauty) {
+    // Light 3x3 blur blended 50 percent, for skin smoothing.
+    final blurred = img.Image(width: src.width, height: src.height, numChannels: 4);
+    for (var y = 0; y < src.height; y++) {
+      for (var x = 0; x < src.width; x++) {
+        var sr = 0.0, sg = 0.0, sb = 0.0, n = 0.0;
+        for (var dy = -1; dy <= 1; dy++) {
+          for (var dx = -1; dx <= 1; dx++) {
+            final nx = x + dx, ny = y + dy;
+            if (nx < 0 || ny < 0 || nx >= src.width || ny >= src.height) continue;
+            final px = src.getPixel(nx, ny);
+            sr += px.r.toDouble(); sg += px.g.toDouble(); sb += px.b.toDouble(); n++;
+          }
+        }
+        final orig = src.getPixel(x, y);
+        blurred.setPixelRgba(x, y, (orig.r + sr / n) / 2, (orig.g + sg / n) / 2, (orig.b + sb / n) / 2, 255);
+      }
+    }
+    image = blurred;
+  }
+  if (prism) {
+    final out = img.Image(width: image.width, height: image.height, numChannels: 4);
+    for (var y = 0; y < image.height; y++) {
+      for (var x = 0; x < image.width; x++) {
+        final a = image.getPixel(x, y);
+        final left = image.getPixel((x - 18).clamp(0, image.width - 1), y);
+        final right = image.getPixel((x + 18).clamp(0, image.width - 1), y);
+        out.setPixelRgba(x, y, a.r * 0.6 + left.r * 0.2 + right.r * 0.2, a.g * 0.6 + left.g * 0.2 + right.g * 0.2, a.b * 0.6 + left.b * 0.2 + right.b * 0.2, 255);
+      }
+    }
+    image = out;
+  }
+  if (lightLeak || dust || colorFlash || nd) {
+    final out = img.Image(width: image.width, height: image.height, numChannels: 4);
+    for (var y = 0; y < image.height; y++) {
+      for (var x = 0; x < image.width; x++) {
+        final px = image.getPixel(x, y);
+        var r = px.r.toDouble(), g = px.g.toDouble(), b = px.b.toDouble();
+        if (lightLeak) {
+          final d1 = math.sqrt(x * x + y * y) / math.sqrt(image.width * image.width + image.height * image.height);
+          final d2 = math.sqrt((image.width - x) * (image.width - x) + (image.height - y) * (image.height - y)) / math.sqrt(image.width * image.width + image.height * image.height);
+          final leak = math.max(0.0, 1 - d1 * 2.2) * 45 + math.max(0.0, 1 - d2 * 2.2) * 30;
+          r += leak; g += leak * 0.6; b += leak * 0.2;
+        }
+        if (colorFlash) {
+          r += 22; g += 8; b -= 8;
+        }
+        if (nd) {
+          r *= 0.72; g *= 0.72; b *= 0.72;
+        }
+        if (dust && _grainNoise(x, y, 999) > 0.985) {
+          r = 255; g = 255; b = 255;
+        }
+        out.setPixelRgba(x, y, _clamp255(r), _clamp255(g), _clamp255(b), 255);
+      }
+    }
+    image = out;
+  }
+  return image;
+}
+
+img.Image blendImages(img.Image first, img.Image second) {
+  final resized = (second.width == first.width && second.height == first.height)
+      ? second
+      : img.copyResize(second, width: first.width, height: first.height);
+  final out = img.Image(width: first.width, height: first.height, numChannels: 4);
+  for (var y = 0; y < first.height; y++) {
+    for (var x = 0; x < first.width; x++) {
+      final a = first.getPixel(x, y);
+      final b = resized.getPixel(x, y);
+      out.setPixelRgba(x, y, (a.r + b.r) / 2, (a.g + b.g) / 2, (a.b + b.b) / 2, 255);
+    }
+  }
+  return out;
+}
+
+img.Image _processBase(
+  img.Image decoded,
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  bool fisheye = false,
+  bool lightLeak = false,
+  bool dust = false,
+  bool prism = false,
+  bool colorFlash = false,
+  bool nd = false,
+  bool beauty = false,
+}) {
+  var working = fisheye ? warpFisheye(decoded) : decoded;
+  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust);
+  return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+}
+
+Uint8List processPhotoBytes(
+  Uint8List bytes,
+  RetroFilter filter, {
+  bool dateStamp = false,
+  String? dateText,
+  Uint8List? doubleExposureBytes,
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  bool fisheye = false,
+  bool lightLeak = false,
+  bool dust = false,
+  bool prism = false,
+  bool colorFlash = false,
+  bool nd = false,
+  bool beauty = false,
+}) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) {
+    throw ArgumentError('Could not decode photo');
+  }
+  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+  if (doubleExposureBytes != null) {
+    final second = img.decodeImage(doubleExposureBytes);
+    if (second != null) {
+      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty);
+      processed = blendImages(processed, secondBase);
+    }
+  }
+  processed = _applyFrame(processed, filter);
+  if (dateStamp && dateText != null && dateText.isNotEmpty) {
+    _drawStamp(processed, dateText);
+  }
+  return Uint8List.fromList(img.encodeJpg(processed, quality: 92));
+}
+
+Uint8List makeCollage(List<Uint8List> photos) {
+  if (photos.isEmpty) {
+    throw ArgumentError('Need at least one photo for a collage');
+  }
+  final decoded = photos.map((b) {
+    final image = img.decodeImage(b);
+    if (image == null) throw ArgumentError('Could not decode photo');
+    return image;
+  }).toList();
+  final pw = decoded.map((i) => i.width).reduce((a, b) => a < b ? a : b);
+  final ph = decoded.map((i) => i.height).reduce((a, b) => a < b ? a : b);
+  const cols = 2;
+  final rows = (decoded.length + cols - 1) ~/ cols;
+  const gap = 6;
+  final out = img.Image(width: pw * cols + gap * (cols - 1), height: ph * rows + gap * (rows - 1), numChannels: 4);
+  img.fill(out, color: img.ColorRgb8(0, 0, 0));
+  for (var i = 0; i < decoded.length; i++) {
+    final small = img.copyResize(decoded[i], width: pw, height: ph);
+    final col = i % cols;
+    final row = i ~/ cols;
+    img.compositeImage(out, small, dstX: col * (pw + gap), dstY: row * (ph + gap));
+  }
+  return Uint8List.fromList(img.encodeJpg(out, quality: 92));
+}
+
+String todayStamp(DateTime now) {
+  final y = now.year.toString().padLeft(4, '0');
+  final m = now.month.toString().padLeft(2, '0');
+  final d = now.day.toString().padLeft(2, '0');
+  return '$y.$m.$d';
+}
