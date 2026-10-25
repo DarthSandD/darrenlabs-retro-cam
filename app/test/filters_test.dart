@@ -1,3 +1,4 @@
+import 'dart:typed_data';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:image/image.dart' as img;
 import 'package:retrocam/filters.dart';
@@ -117,5 +118,19 @@ void main() {
     final decoded = img.decodeImage(out);
     expect(decoded, isNotNull);
     expect(decoded!.width, 16);
+  });
+
+  test('cropToAspectBytes centre-crops without stretching', () {
+    final bytes = Uint8List.fromList(img.encodeJpg(solid(400, 300, 120, 100, 80)));
+    final square = img.decodeImage(cropToAspectBytes(bytes, 1.0))!;
+    expect(square.width, 300);
+    expect(square.height, 300);
+    final tall = img.decodeImage(cropToAspectBytes(bytes, 0.75))!;
+    expect(tall.width, 225);
+    expect(tall.height, 300);
+    final same = cropToAspectBytes(bytes, 400 / 300);
+    expect(same.length, bytes.length);
+    final invalid = cropToAspectBytes(Uint8List.fromList([1, 2, 3]), 1.0);
+    expect(invalid.length, 3);
   });
 }

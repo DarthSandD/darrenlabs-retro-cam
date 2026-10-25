@@ -699,6 +699,36 @@ img.Image _processBase(
   return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
 }
 
+/// Centre-crop a JPEG to [aspect] (width / height) without stretching.
+/// If the image already matches the aspect (within 0.01) or cannot be
+/// decoded, the original bytes are returned unchanged, so a failed crop
+/// never breaks a capture.
+Uint8List cropToAspectBytes(Uint8List bytes, double aspect) {
+  try {
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null) return bytes;
+    final imageAspect = decoded.width / decoded.height;
+    if ((imageAspect - aspect).abs() < 0.01) return bytes;
+    int cropW, cropH, x, y;
+    if (imageAspect > aspect) {
+      cropH = decoded.height;
+      cropW = (decoded.height * aspect).round();
+      x = (decoded.width - cropW) ~/ 2;
+      y = 0;
+    } else {
+      cropW = decoded.width;
+      cropH = (decoded.width / aspect).round();
+      x = 0;
+      y = (decoded.height - cropH) ~/ 2;
+    }
+    if (cropW < 10 || cropH < 10) return bytes;
+    final cropped = img.copyCrop(decoded, x: x, y: y, width: cropW, height: cropH);
+    return Uint8List.fromList(img.encodeJpg(cropped, quality: 95));
+  } catch (_) {
+    return bytes;
+  }
+}
+
 Uint8List processPhotoBytes(
   Uint8List bytes,
   RetroFilter filter, {
