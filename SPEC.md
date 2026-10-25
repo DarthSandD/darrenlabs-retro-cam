@@ -141,3 +141,16 @@ deferred, with video looks already usable as photo presets.
 Home is now the viewfinder, with a bottom camera carousel to switch
 cameras without leaving the frame. Full camera list is secondary,
 via the list button. Flutter analyze clean, 7 tests passed.
+
+## v4 CI APK delivered (2026-10-25)
+Run 40179712701 success in 8m28s, commit 727b81c.
+APK 51M, sha256 b61beac4b5026f1aebf7f05e9fc32da66799892bd810d42538cbacb080bdaa35,
+package com.darrenlabs.retrocam, version 1.0.0 code 1, minSdk 24, targetSdk 36, label Retro Cam.
+Phone check still pending.
+
+## v5 - Dazz flow study rebuild (2026-10-25)
+Studied public guides and App Store listing first, not the IPA binary.
+Viewfinder: no AppBar, overlay controls on preview, camera name and
+hint on preview, text camera strip with selected underline, bottom
+row Album / shutter / camera menu. Full list is now the camera
+manager: tap to use, eye to hide from strip. Analyze clean, 7 tests passed.

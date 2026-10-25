@@ -88,7 +88,7 @@ class _PickerPageState extends State<PickerPage> {
           const Padding(
             padding: EdgeInsets.all(16),
             child: Text(
-              'Pick a camera, then frame your shot. The viewfinder stays large for every camera. Tap the eye to hide a camera from this menu.',
+              'Tap a camera to use it in the viewfinder. The viewfinder stays large for every camera. Tap the eye to hide a camera from the strip.',
               style: TextStyle(color: Colors.white70),
             ),
           ),
@@ -106,9 +106,7 @@ class _PickerPageState extends State<PickerPage> {
                   icon: const Icon(Icons.visibility_off, size: 20),
                   onPressed: () => setState(() => _hidden.add(filter)),
                 ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(builder: (_) => ViewfinderPage(filter: filter)),
-                ),
+                onTap: () => Navigator.of(context).pop(filter),
               ),
           ],
           const SizedBox(height: 24),
@@ -234,6 +232,20 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
     await _openDarkroom(bytes);
   }
 
+  Future<void> _openCameraManager() async {
+    final chosen = await Navigator.of(context).push<RetroFilter>(
+      MaterialPageRoute<RetroFilter>(builder: (_) => const PickerPage()),
+    );
+    if (chosen != null && mounted) setState(() => _filter = chosen);
+  }
+
+  Widget _overlayButton({required IconData icon, required VoidCallback? onPressed, Color? color, Widget? child}) {
+    return Container(
+      decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black54),
+      child: IconButton(icon: child ?? Icon(icon, color: color ?? Colors.white, size: 20), onPressed: onPressed),
+    );
+  }
+
   Widget _slider(String label, double value, ValueChanged<double> onChanged) {
     return Row(
       children: [
@@ -251,23 +263,6 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
     final controller = _controller;
     return Scaffold(
       backgroundColor: Colors.black,
-      appBar: AppBar(
-        title: Text(_filter.label),
-        backgroundColor: Colors.black,
-        actions: [
-          IconButton(tooltip: 'All cameras', icon: const Icon(Icons.list), onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const PickerPage()))),
-          IconButton(tooltip: 'Album', icon: const Icon(Icons.photo_library), onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()))),
-          IconButton(tooltip: 'Flash', icon: Icon(_flash ? Icons.flash_on : Icons.flash_off, color: _flash ? Colors.amber.shade300 : Colors.white), onPressed: () async {
-            setState(() => _flash = !_flash);
-            await controller?.setFlashMode(_flash ? FlashMode.always : FlashMode.off);
-          }),
-          IconButton(tooltip: 'Timer', icon: Text(_timerSeconds == 0 ? 'Off' : '${_timerSeconds}s', style: TextStyle(color: _timerSeconds > 0 ? Colors.amber.shade300 : Colors.white)), onPressed: () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0)),
-          IconButton(tooltip: 'Grid', icon: Icon(Icons.grid_on, color: _grid ? Colors.amber.shade300 : Colors.white), onPressed: () => setState(() => _grid = !_grid)),
-          IconButton(tooltip: 'Switch camera', icon: const Icon(Icons.cameraswitch), onPressed: _cameras.length > 1 ? () => _startCamera((_cameraIndex + 1) % _cameras.length) : null),
-          IconButton(tooltip: 'Import photo', icon: const Icon(Icons.photo), onPressed: _importPhoto),
-          IconButton(tooltip: 'Colour controls', icon: Icon(Icons.tune, color: _showSliders ? Colors.amber.shade300 : Colors.white), onPressed: () => setState(() => _showSliders = !_showSliders)),
-        ],
-      ),
       body: SafeArea(
         child: Column(
           children: [
@@ -284,16 +279,48 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                   if (_grid) const _GridOverlay(),
                   if (_countdown > 0)
                     Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.bold))),
+                  Positioned(
+                    top: 8,
+                    left: 8,
+                    right: 8,
+                    child: Row(
+                      children: [
+                        _overlayButton(icon: Icons.photo_library, onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()))),
+                        const SizedBox(width: 6),
+                        _overlayButton(icon: Icons.photo, onPressed: _importPhoto),
+                        const Spacer(),
+                        _overlayButton(icon: _flash ? Icons.flash_on : Icons.flash_off, color: _flash ? Colors.amber.shade300 : Colors.white, onPressed: () async {
+                          setState(() => _flash = !_flash);
+                          await controller?.setFlashMode(_flash ? FlashMode.always : FlashMode.off);
+                        }),
+                        const SizedBox(width: 6),
+                        _overlayButton(icon: Icons.timer, onPressed: () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0), child: Text(_timerSeconds == 0 ? 'Off' : '${_timerSeconds}s', style: TextStyle(color: _timerSeconds > 0 ? Colors.amber.shade300 : Colors.white, fontSize: 12))),
+                        const SizedBox(width: 6),
+                        _overlayButton(icon: Icons.grid_on, color: _grid ? Colors.amber.shade300 : Colors.white, onPressed: () => setState(() => _grid = !_grid)),
+                        const SizedBox(width: 6),
+                        _overlayButton(icon: Icons.cameraswitch, onPressed: _cameras.length > 1 ? () => _startCamera((_cameraIndex + 1) % _cameras.length) : null),
+                        const SizedBox(width: 6),
+                        _overlayButton(icon: Icons.tune, color: _showSliders ? Colors.amber.shade300 : Colors.white, onPressed: () => setState(() => _showSliders = !_showSliders)),
+                      ],
+                    ),
+                  ),
+                  Positioned(
+                    left: 12,
+                    bottom: 12,
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(_filter.label, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, shadows: [Shadow(blurRadius: 4, color: Colors.black)])),
+                        Text(_filter.hint, style: const TextStyle(color: Colors.white70, shadows: [Shadow(blurRadius: 4, color: Colors.black)])),
+                      ],
+                    ),
+                  ),
                 ],
               ),
             ),
-            Padding(
-              padding: const EdgeInsets.symmetric(vertical: 6),
-              child: Text('${_filter.category} - ${_filter.hint}', style: const TextStyle(color: Colors.white70)),
-            ),
             if (_showSliders)
               Padding(
-                padding: const EdgeInsets.symmetric(horizontal: 16),
+                padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
                 child: Column(
                   children: [
                     _slider('Temp', _temp, (v) => setState(() => _temp = v)),
@@ -303,35 +330,40 @@ class _ViewfinderPageState extends State<ViewfinderPage> {
                 ),
               ),
             SizedBox(
-              height: 44,
+              height: 46,
               child: ListView(
                 scrollDirection: Axis.horizontal,
                 padding: const EdgeInsets.symmetric(horizontal: 12),
                 children: RetroFilter.values.map((f) {
                   final selected = f == _filter;
-                  return Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                    child: ChoiceChip(
-                      label: Text(f.label),
-                      selected: selected,
-                      selectedColor: Colors.amber.shade300,
-                      labelStyle: TextStyle(color: selected ? Colors.black : Colors.white),
-                      onSelected: (_) => setState(() => _filter = f),
+                  return GestureDetector(
+                    onTap: () => setState(() => _filter = f),
+                    child: Container(
+                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 12),
+                      decoration: BoxDecoration(border: Border(bottom: BorderSide(color: selected ? Colors.amber.shade300 : Colors.transparent, width: 3))),
+                      child: Text(f.label, style: TextStyle(fontWeight: selected ? FontWeight.bold : FontWeight.normal, color: selected ? Colors.white : Colors.white60)),
                     ),
                   );
                 }).toList(),
               ),
             ),
             Padding(
-              padding: const EdgeInsets.only(bottom: 12, top: 4),
-              child: GestureDetector(
-                onTap: _capture,
-                child: Container(
-                  width: 72,
-                  height: 72,
-                  decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 4), color: _busy ? Colors.white24 : Colors.white),
-                  child: _busy ? const Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator(strokeWidth: 3)) : null,
-                ),
+              padding: const EdgeInsets.fromLTRB(24, 4, 24, 12),
+              child: Row(
+                mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                children: [
+                  IconButton(tooltip: 'Album', icon: const Icon(Icons.photo_library, size: 28), onPressed: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()))),
+                  GestureDetector(
+                    onTap: _capture,
+                    child: Container(
+                      width: 72,
+                      height: 72,
+                      decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Colors.white, width: 4), color: _busy ? Colors.white24 : Colors.white),
+                      child: _busy ? const Padding(padding: EdgeInsets.all(20), child: CircularProgressIndicator(strokeWidth: 3)) : null,
+                    ),
+                  ),
+                  IconButton(tooltip: 'Camera menu', icon: const Icon(Icons.menu, size: 28), onPressed: _openCameraManager),
+                ],
               ),
             ),
           ],
