@@ -8,15 +8,23 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:permission_handler/permission_handler.dart';
+import 'package:flutter_displaymode/flutter_displaymode.dart';
 import 'package:video_player/video_player.dart';
 
 import 'camera_icons.dart';
 import 'filters.dart';
 import 'spring.dart';
 
-void main() {
+Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]);
+  // Ask Android for the highest display mode (e.g. 120 Hz) when the device
+  // supports it. Without this, some phones keep Flutter apps at 60 Hz.
+  // No-op on devices without a higher mode, and safe to ignore failures.
+  try {
+    await FlutterDisplayMode.setHighRefreshRate();
+  } catch (_) {}
   runApp(const RetroCamApp());
 }
 
@@ -25,7 +33,7 @@ class RetroCamApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Emulsion',
+      title: 'Camellia',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -110,7 +118,7 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
               borderRadius: BorderRadius.all(Radius.circular(24)),
             ),
             clipBehavior: Clip.antiAlias,
-            child: Stack(
+            child: RepaintBoundary(child: Stack(
               fit: StackFit.expand,
               children: [
                 // Thumb behind glass, at 0.6 so the colourful page
@@ -121,12 +129,12 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
                 Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.1, child: Center(child: _filterIcon(filter, 36)))),
               ],
-            ),
+            )),
           ),
-        const SizedBox(height: 4),
+        const SizedBox(height: 6),
         SizedBox(
           width: 76,
-          child: Text(filter.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, fontWeight: selected ? FontWeight.bold : FontWeight.normal, color: selected ? Color(0xFFF2F2F7) : Colors.white70)),
+          child: Text(filter.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, height: 1.4, fontWeight: selected ? FontWeight.bold : FontWeight.w500, color: selected ? Color(0xFFF2F2F7) : Colors.white70)),
         ),
         ],
       ),
@@ -147,10 +155,19 @@ class _PickerPageState extends State<PickerPage> {
   @override
   void initState() {
     super.initState();
+    _loadThumbs();
+  }
+
+  // Thumbs load one filter at a time, after the first frame, so opening the
+  // picker does not block the UI thread and stutter scrolling or the
+  // camera. Glass cards show their gradient until a thumb is ready.
+  Future<void> _loadThumbs() async {
     final sample = _samplePhotoBytes();
     for (final f in RetroFilter.values) {
       try {
-        _thumbs[f] = processPhotoBytes(sample, f);
+        final thumb = await Future(() => processPhotoBytes(sample, f));
+        if (!mounted) return;
+        setState(() => _thumbs[f] = thumb);
       } catch (_) {}
     }
   }
@@ -159,7 +176,7 @@ class _PickerPageState extends State<PickerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Emulsion'),
+        title: const Text('Camellia', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 22, height: 1.2, letterSpacing: 0.5)),
         backgroundColor: Colors.black,
         actions: [
           if (_hidden.isNotEmpty)
@@ -202,14 +219,15 @@ class _PickerPageState extends State<PickerPage> {
               child: Text(
                 'Tap a camera to use it in the viewfinder. The viewfinder stays large for every camera. Long-press a card to hide it from the strip.',
                 textAlign: TextAlign.center,
-                style: TextStyle(color: Colors.white70),
+                style: TextStyle(color: Colors.white70, fontSize: 15, height: 1.6),
               ),
             ),
           ),
           for (final category in _categories) ...[
             Padding(
               padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
-              child: LiquidGlassContainer(
+              child: RepaintBoundary(
+                child: LiquidGlassContainer(
                 borderRadius: 28,
                 blur: 20,
                 opacity: 0.15,
@@ -217,8 +235,8 @@ class _PickerPageState extends State<PickerPage> {
                   padding: const EdgeInsets.all(16),
                   child: Column(
                     children: [
-                      Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500))),
-                      const SizedBox(height: 12),
+                      Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 0.5))),
+                      const SizedBox(height: 16),
                       Wrap(
                         alignment: WrapAlignment.center,
                         runAlignment: WrapAlignment.center,
@@ -236,6 +254,7 @@ class _PickerPageState extends State<PickerPage> {
                       ),
                     ],
                   ),
+                ),
                 ),
               ),
             ),
@@ -304,16 +323,39 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 500));
     _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
+    _loadThumbs();
+  }
+
+  Future<void> _loadThumbs() async {
     final sample = _samplePhotoBytes();
     for (final f in RetroFilter.values) {
       try {
-        _thumbs[f] = processPhotoBytes(sample, f);
+        final thumb = await Future(() => processPhotoBytes(sample, f));
+        if (!mounted) return;
+        setState(() => _thumbs[f] = thumb);
       } catch (_) {}
     }
   }
 
   Future<void> _initCamera() async {
     try {
+      // A fresh install has no Camera permission until it is asked for.
+      // Without this, camera initialize fails and the preview stays black.
+      try {
+        // Never let a permission prompt hang the preview forever: if the
+        // plugin does not answer in 5s, fall through to camera initialize,
+        // which will report its own error with a Grant button.
+        final statuses = await [Permission.camera, Permission.microphone].request().timeout(const Duration(seconds: 5), onTimeout: () => <Permission, PermissionStatus>{});
+        if (statuses[Permission.camera] != null && statuses[Permission.camera] != PermissionStatus.granted) {
+          if (mounted) {
+            setState(() => _error = 'Camera permission denied. Tap Grant permission below, then allow Camera and Microphone.');
+          }
+          return;
+        }
+      } catch (_) {
+        // If the permission plugin cannot run (e.g. in a test), fall through
+        // and let camera initialize report its own error.
+      }
       final cameras = await availableCameras();
       if (!mounted) return;
       setState(() {
@@ -535,7 +577,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
               child: Center(child: Icon(icon, color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 32)),
             ),
             const SizedBox(height: 8),
-            Text(label, textAlign: TextAlign.center, style: TextStyle(color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, fontWeight: FontWeight.w400)),
+            Text(label, textAlign: TextAlign.center, style: TextStyle(color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, height: 1.4, fontWeight: FontWeight.bold)),
           ],
         ),
       ),
@@ -586,7 +628,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                                 decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white38), borderRadius: BorderRadius.circular(20)),
-                                child: FittedBox(fit: BoxFit.scaleDown, child: Text.rich(TextSpan(children: [TextSpan(text: 'TONE ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$tone  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500)), TextSpan(text: 'COLOR ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$color  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500)), TextSpan(text: 'PALETTE ', style: TextStyle(color: Colors.white70)), TextSpan(text: palette, style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.w500))], style: TextStyle(fontSize: 13, letterSpacing: 1.0)))),
+                                child: FittedBox(fit: BoxFit.scaleDown, child: Text.rich(TextSpan(children: [TextSpan(text: 'TONE ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$tone  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold)), TextSpan(text: 'COLOR ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$color  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold)), TextSpan(text: 'PALETTE ', style: TextStyle(color: Colors.white70)), TextSpan(text: palette, style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold))], style: TextStyle(fontSize: 13, letterSpacing: 1.0, height: 1.4)))),
                               ),
                             ),
                           ),
@@ -642,14 +684,46 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                 if (widget.testPreview != null) {
                                   preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: SizedBox(width: 100, height: 100 / 0.75, child: widget.testPreview!)));
                                 } else if (_error != null) {
-                                  preview = Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)));
+                                  preview = Center(
+                                    child: Padding(
+                                      padding: const EdgeInsets.all(24),
+                                      child: Column(
+                                        mainAxisSize: MainAxisSize.min,
+                                        children: [
+                                          Text(_error!, textAlign: TextAlign.center),
+                                          const SizedBox(height: 16),
+                                          ElevatedButton(
+                                            onPressed: () {
+                                              setState(() => _error = null);
+                                              _initCamera();
+                                            },
+                                            child: const Text('Grant permission'),
+                                          ),
+                                        ],
+                                      ),
+                                    ),
+                                  );
                                 } else if (controller != null && controller.value.isInitialized) {
-                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: CameraPreview(controller)));
+                                  // Live camera is a native texture, not Flutter-drawn content.
+                                  // ColorFiltered and ImageFiltered are not reliable over it
+                                  // on Android with Impeller and can render black, so the live
+                                  // preview runs unfiltered. The chosen filter still applies
+                                  // to captured photos, Darkroom, and picker thumbs, which are
+                                  // Flutter images and filter correctly.
+                                  preview = FittedBox(fit: BoxFit.cover, child: CameraPreview(controller));
                                 } else {
                                   preview = const Center(child: CircularProgressIndicator());
                                 }
                                 if (blur < 0.1) return preview;
-                                return ImageFiltered(imageFilter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur), child: preview);
+                                // Menu/aspect dim: an opacity overlay over the texture, not a
+                                // filter, so the camera cannot go black when the menu opens.
+                                return Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    preview,
+                                    Container(color: Colors.black.withValues(alpha: (blur / 27 * 0.5).clamp(0.0, 0.5))),
+                                  ],
+                                );
                               },
                             ),
                             if (_grid) const _GridOverlay(),
@@ -680,7 +754,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                       decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white38), borderRadius: BorderRadius.circular(16)),
-                                      child: Text(_filter.label.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 13, fontWeight: FontWeight.w400, letterSpacing: 1.5)),
+                                      child: Text(_filter.label.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 13, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 1.5)),
                                     ),
                                   ),
                                 ),
@@ -695,7 +769,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     child: Container(
                                       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
                                       decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.30), borderRadius: BorderRadius.circular(16), border: Border.all(color: Colors.white38)),
-                                      child: Text(_filterNotice!.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 16, fontWeight: FontWeight.w500, letterSpacing: 1.5)),
+                                      child: Text(_filterNotice!.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 16, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 1.5)),
                                     ),
                                   ),
                                 ),
@@ -717,7 +791,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                             children: [
                                               const Text('ASPECT RATIO', style: TextStyle(color: Colors.white70, fontSize: 11, letterSpacing: 2.0)),
                                               const SizedBox(height: 12),
-                                              Text(aspect.$2, style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 36, fontWeight: FontWeight.w500)),
+                                              Text(aspect.$2, style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 36, fontWeight: FontWeight.bold, height: 1.2)),
                                               const SizedBox(height: 12),
                                               Container(width: aspect.$1 * 80, height: 80, decoration: BoxDecoration(border: Border.all(color: Color(0xFFF2F2F7), width: 2), borderRadius: BorderRadius.circular(8))),
                                               const SizedBox(height: 8),
@@ -898,7 +972,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                           ),
                                           SizedBox(
                                             width: 64,
-                                            child: Text(_filter.label, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70, fontSize: 10)),
+                                            child: Text(_filter.label, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70, fontSize: 10, height: 1.4, fontWeight: FontWeight.w500)),
                                           ),
                                         ],
                                       ),
@@ -914,11 +988,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                         TextButton(onPressed: () { if (_recording) return; setState(() {
                                           _videoMode = false;
                                           if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                        }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                        }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.w500 : FontWeight.bold))),
                                         TextButton(onPressed: () { if (_recording) return; setState(() {
                                           _videoMode = true;
                                           if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                        }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                        }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.bold : FontWeight.w500))),
                                       ],
                                     ),
                                   if (_videoMode && !_showStrip)
@@ -944,16 +1018,16 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   TextButton(onPressed: () { if (_recording) return; setState(() {
                                     _videoMode = false;
                                     if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                  }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                  }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.w500 : FontWeight.bold))),
                                   TextButton(onPressed: () { if (_recording) return; setState(() {
                                     _videoMode = true;
                                     if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                  }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                  }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.bold : FontWeight.w500))),
                                 ],
                               ),
                             ),
                             SizedBox(
-                              height: 96,
+                              height: 104,
                               child: ListView(
                                 controller: _stripController,
                                 physics: const BouncingScrollPhysics(),
@@ -1070,7 +1144,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                         child: Center(child: _stylesIcon()),
                                       ),
                                       const SizedBox(height: 6),
-                                        Text('STYLES', textAlign: TextAlign.center, style: TextStyle(color: _showStylePad ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, fontWeight: FontWeight.w400)),
+                                        Text('STYLES', textAlign: TextAlign.center, style: TextStyle(color: _showStylePad ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, height: 1.4, fontWeight: FontWeight.bold)),
                                       ],
                                     ),
                                   ),
@@ -1697,6 +1771,7 @@ class VideoPlayerPage extends StatefulWidget {
 class _VideoPlayerPageState extends State<VideoPlayerPage> {
   late final VideoPlayerController _controller;
   bool _ready = false;
+  String? _videoError;
 
   @override
   void initState() {
@@ -1707,6 +1782,8 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
         setState(() => _ready = true);
         _controller.play();
       }
+    }).catchError((e) {
+      if (mounted) setState(() => _videoError = 'Video failed to play: $e');
     });
   }
 
@@ -1734,7 +1811,9 @@ class _VideoPlayerPageState extends State<VideoPlayerPage> {
       ),
       backgroundColor: Colors.black,
       body: Center(
-        child: _ready
+        child: _videoError != null
+            ? Padding(padding: const EdgeInsets.all(24), child: Text(_videoError!, textAlign: TextAlign.center))
+            : _ready
             ? GestureDetector(
                 onTap: () {
                   if (_controller.value.isPlaying) {

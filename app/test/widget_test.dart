@@ -20,5 +20,11 @@ void main() {
     await tester.pump();
     expect(find.text('Slide 35'), findsOneWidget);
     expect(find.text('Classic SLR'), findsWidgets);
+    // Camera init uses a 5s permission timeout in production code, so pump
+    // past it before the test ends, otherwise flutter_test reports a
+    // pending Timer at teardown. On a phone the permission dialog answers
+    // long before the timeout.
+    await tester.pump(const Duration(seconds: 6));
+    await tester.pump();
   });
 }
