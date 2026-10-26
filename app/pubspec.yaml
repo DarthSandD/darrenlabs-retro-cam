@@ -1,5 +1,5 @@
 name: retrocam
-description: "Darren Labs Retro Cam - an original vintage camera for Android. Own code, own filters, no copied brand, assets, or proprietary code."
+description: "Darren Labs Emulsion - an original vintage camera for Android. Own code, own filters, no copied brand, assets, or proprietary code."
 publish_to: 'none'
 version: 1.0.0+1
 
@@ -13,6 +13,7 @@ dependencies:
   image: ^4.5.4
   image_picker: ^1.2.0
   path_provider: ^2.1.5
+  video_player: ^2.9.0
 
 dev_dependencies:
   flutter_test:

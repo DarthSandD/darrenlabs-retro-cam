@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -7,6 +8,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
+import 'package:video_player/video_player.dart';
 
 import 'camera_icons.dart';
 import 'filters.dart';
@@ -23,7 +25,7 @@ class RetroCamApp extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     return MaterialApp(
-      title: 'Retro Cam',
+      title: 'Emulsion',
       debugShowCheckedModeBanner: false,
       theme: ThemeData(
         brightness: Brightness.dark,
@@ -48,13 +50,13 @@ Future<Directory> _galleryDir() async {
 const _categories = ['Vintage 135', 'Vintage 120', 'Inst collection', 'Digital', 'Video looks'];
 
 Uint8List _samplePhotoBytes() {
-  final image = img.Image(width: 96, height: 96, numChannels: 4);
-  for (var y = 0; y < 96; y++) {
-    for (var x = 0; x < 96; x++) {
-      image.setPixelRgba(x, y, (x * 255 ~/ 95), (y * 255 ~/ 95), 120, 255);
+  final image = img.Image(width: 256, height: 256, numChannels: 4);
+  for (var y = 0; y < 256; y++) {
+    for (var x = 0; x < 256; x++) {
+      image.setPixelRgba(x, y, (x * 255 ~/ 255), (y * 255 ~/ 255), 120, 255);
     }
   }
-  return Uint8List.fromList(img.encodeJpg(image, quality: 80));
+  return Uint8List.fromList(img.encodeJpg(image, quality: 95));
 }
 
 
@@ -63,60 +65,71 @@ Uint8List _samplePhotoBytes() {
 /// a copied asset. The strip cards and the camera button both use it.
 Widget _filterIcon(RetroFilter filter, double size) => newCameraIcon(filter, size);
 
-Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, Widget? trailing}) {
-  return GestureDetector(
-    onTap: onTap,
-    child: Column(
-      mainAxisSize: MainAxisSize.min,
-      children: [
-        Container(
-          width: 64,
-          height: 64,
+/// Liquid glass, as Darren supplied it: ClipRRect, BackdropFilter blur,
+/// semi-transparent white, and a subtle white border to catch the light.
+/// Values match his code: blur 20, opacity 0.1, border white 0.2 at 1.5.
+/// withValues is used instead of the deprecated withOpacity, same values.
+class LiquidGlassContainer extends StatelessWidget {
+  final Widget child;
+  final double borderRadius;
+  final double blur;
+  final double opacity;
+  const LiquidGlassContainer({super.key, required this.child, this.borderRadius = 20.0, this.blur = 20.0, this.opacity = 0.1});
+  @override
+  Widget build(BuildContext context) {
+    return ClipRRect(
+      borderRadius: BorderRadius.circular(borderRadius),
+      child: BackdropFilter(
+        filter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
+        child: Container(
           decoration: BoxDecoration(
-            color: Colors.black,
-            border: Border.all(color: selected ? Colors.amber.shade300 : Colors.white24, width: selected ? 2 : 1),
-            borderRadius: BorderRadius.circular(8),
+            borderRadius: BorderRadius.circular(borderRadius),
+            color: Colors.white.withValues(alpha: opacity),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 1.5),
           ),
-          clipBehavior: Clip.antiAlias,
-          child: Stack(
-            fit: StackFit.expand,
-            children: [
-              // Contain, not cover: the full frame shows 1:1, so a sprocket
-              // panorama keeps its bands, a 3D pair keeps both panels, and
-              // an instant photo keeps its white border, instead of being
-              // cropped to a square. The frame itself is the icon, so no
-              // dark circle covers it. Frameless filters keep their icon.
-              if (thumb != null) Image.memory(thumb, fit: BoxFit.contain) else Container(color: Colors.white12),
-              if (filter.frame == FrameKind.none)
-                Center(
-                  child: Container(
-                    width: 40,
-                    height: 40,
-                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
-                    child: _filterIcon(filter, 28),
-                  ),
-                )
-              else
-                Positioned(
-                  top: 2,
-                  right: 2,
-                  child: Container(
-                    width: 30,
-                    height: 30,
-                    decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black45),
-                    child: Center(child: _filterIcon(filter, 24)),
-                  ),
-                ),
-              if (trailing != null) Positioned(top: 2, right: 2, child: trailing),
-            ],
-          ),
+          child: child,
         ),
+      ),
+    );
+  }
+}
+
+Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, VoidCallback? onLongPress}) {
+  return SizedBox(
+    width: 76,
+    child: GestureDetector(
+      onTap: onTap,
+      onLongPress: onLongPress,
+      child: Column(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Container(
+            width: 64,
+            height: 64,
+            decoration: const BoxDecoration(
+              borderRadius: BorderRadius.all(Radius.circular(24)),
+            ),
+            clipBehavior: Clip.antiAlias,
+            child: Stack(
+              fit: StackFit.expand,
+              children: [
+                // Thumb behind glass, at 0.6 so the colourful page
+                // behind it also shows through, then the user's
+                // LiquidGlassContainer over it, with the before detailed
+                // coloured icon centred in it, concentric, for every filter.
+                Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFFE91E63), Color(0xFF4CAF50), Color(0xFF00BCD4)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
+                if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
+                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.1, child: Center(child: _filterIcon(filter, 36)))),
+              ],
+            ),
+          ),
         const SizedBox(height: 4),
         SizedBox(
-          width: 72,
+          width: 76,
           child: Text(filter.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, fontWeight: selected ? FontWeight.bold : FontWeight.normal, color: selected ? Color(0xFFF2F2F7) : Colors.white70)),
         ),
-      ],
+        ],
+      ),
     ),
   );
 }
@@ -146,7 +159,7 @@ class _PickerPageState extends State<PickerPage> {
   Widget build(BuildContext context) {
     return Scaffold(
       appBar: AppBar(
-        title: const Text('Retro Cam'),
+        title: const Text('Emulsion'),
         backgroundColor: Colors.black,
         actions: [
           if (_hidden.isNotEmpty)
@@ -177,42 +190,59 @@ class _PickerPageState extends State<PickerPage> {
           ),
         ],
       ),
-      body: ListView(
+      body: Stack(
+        children: [
+          Positioned.fill(child: Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Colors.purple, Colors.orangeAccent], begin: Alignment.topLeft, end: Alignment.bottomRight)))),
+          ListView(
                   physics: const BouncingScrollPhysics(),
         children: [
           const Padding(
             padding: EdgeInsets.all(16),
-            child: Text(
-              'Tap a camera to use it in the viewfinder. The viewfinder stays large for every camera. Tap the eye to hide a camera from the strip.',
-              style: TextStyle(color: Colors.white70),
+            child: Center(
+              child: Text(
+                'Tap a camera to use it in the viewfinder. The viewfinder stays large for every camera. Long-press a card to hide it from the strip.',
+                textAlign: TextAlign.center,
+                style: TextStyle(color: Colors.white70),
+              ),
             ),
           ),
           for (final category in _categories) ...[
             Padding(
-              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
-              child: Text(category, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500)),
-            ),
-            Padding(
-              padding: const EdgeInsets.symmetric(horizontal: 8),
-              child: Wrap(
-                spacing: 8,
-                runSpacing: 12,
-                children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
-                  return _cameraCard(
-                    filter: filter,
-                    selected: false,
-                    thumb: _thumbs[filter],
-                    onTap: () => Navigator.of(context).pop(filter),
-                    trailing: GestureDetector(
-                      onTap: () => setState(() => _hidden.add(filter)),
-                      child: Container(decoration: const BoxDecoration(shape: BoxShape.circle, color: Colors.black54), child: const Icon(Icons.visibility_off, size: 14, color: Color(0xFFF2F2F7))),
-                    ),
-                  );
-                }).toList(),
+              padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+              child: LiquidGlassContainer(
+                borderRadius: 28,
+                blur: 20,
+                opacity: 0.15,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: Column(
+                    children: [
+                      Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 18, fontWeight: FontWeight.w500))),
+                      const SizedBox(height: 12),
+                      Wrap(
+                        alignment: WrapAlignment.center,
+                        runAlignment: WrapAlignment.center,
+                        spacing: 12,
+                        runSpacing: 16,
+                        children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
+                          return _cameraCard(
+                            filter: filter,
+                            selected: false,
+                            thumb: _thumbs[filter],
+                            onTap: () => Navigator.of(context).pop(filter),
+                            onLongPress: () => setState(() => _hidden.add(filter)),
+                          );
+                        }).toList(),
+                      ),
+                    ],
+                  ),
+                ),
               ),
             ),
           ],
           const SizedBox(height: 24),
+        ],
+          ),
         ],
       ),
     );
@@ -230,6 +260,10 @@ class ViewfinderPage extends StatefulWidget {
 class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStateMixin {
   late RetroFilter _filter = widget.filter;
   bool _videoMode = false;
+  bool _recording = false;
+  DateTime? _recordStart;
+  Duration _recordElapsed = Duration.zero;
+  Timer? _recordTimer;
   bool _showStrip = false;
   late final AnimationController _menuController;
   late final AnimationController _shutterController;
@@ -241,7 +275,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   double _zoomBase = 1.0;
   bool _showExposure = false;
   int _aspectIndex = 0;
-  final List<(double, String)> _aspects = [(0.75, '3:4'), (1.333, '4:3'), (1.0, '1:1')];
+  final List<(double, String)> _aspects = [(0.75, '3:4'), (1.333, '4:3'), (1.0, '1:1'), (0.5625, '9:16')];
   String? _filterNotice;
   int _filterNoticeToken = 0;
   bool _showAspectOverlay = false;
@@ -297,7 +331,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<void> _startCamera(int index) async {
     final old = _controller;
     await old?.dispose();
-    final controller = CameraController(_cameras[index], ResolutionPreset.high, enableAudio: false);
+    final controller = CameraController(_cameras[index], ResolutionPreset.high, enableAudio: true);
     try {
       await controller.initialize();
       await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
@@ -318,6 +352,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   void dispose() {
     _menuController.dispose();
     _shutterController.dispose();
+    _recordTimer?.cancel();
     _controller?.dispose();
     _stripController.dispose();
     super.dispose();
@@ -341,6 +376,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 
   void _selectFilter(RetroFilter f) {
+    if (_recording) return;
     final token = ++_filterNoticeToken;
     setState(() {
       _filter = f;
@@ -354,7 +390,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   void _cycleAspect() {
     final token = ++_aspectOverlayToken;
     setState(() {
-      _aspectIndex = (_aspectIndex + 1) % _aspects.length;
+      _aspectIndex = (_aspectIndex + 1) % (_aspects.length + 1);
       _showAspectOverlay = true;
     });
     _setMenu(false);
@@ -363,7 +399,57 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     });
   }
 
+  String _formatDuration(Duration d) {
+    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '$m:$s';
+  }
+
+  Future<void> _startRecording() async {
+    final controller = _controller;
+    if (controller == null || !controller.value.isInitialized) return;
+    try {
+      await controller.startVideoRecording();
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Video failed to start: $e')));
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _recording = true;
+      _recordStart = DateTime.now();
+      _recordElapsed = Duration.zero;
+    });
+    _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted && _recordStart != null) setState(() => _recordElapsed = DateTime.now().difference(_recordStart!));
+    });
+  }
+
+  Future<void> _stopRecording() async {
+    final controller = _controller;
+    if (controller == null) return;
+    _recordTimer?.cancel();
+    try {
+      final file = await controller.stopVideoRecording();
+      final dir = await _galleryDir();
+      final dest = File('${dir.path}/video_${DateTime.now().millisecondsSinceEpoch}.mp4');
+      await File(file.path).copy(dest.path);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Video saved to Album')));
+    } catch (e) {
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Video failed to save: $e')));
+    }
+    if (mounted) setState(() => _recording = false);
+  }
+
   Future<void> _capture() async {
+    if (_videoMode) {
+      if (_recording) {
+        await _stopRecording();
+      } else {
+        await _startRecording();
+      }
+      return;
+    }
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized || _busy) return;
     setState(() => _busy = true);
@@ -379,7 +465,9 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       final shot = await controller.takePicture();
       final bytes = await shot.readAsBytes();
       if (!mounted) return;
-      final cropped = cropToAspectBytes(bytes, _aspects[_aspectIndex].$1);
+      final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
+      final captureAspects = [..._aspects, (screenAspectCap, 'FULL')];
+      final cropped = cropToAspectBytes(bytes, captureAspects[_aspectIndex].$1);
       await _openDarkroom(cropped);
     } catch (e) {
       if (mounted) {
@@ -466,11 +554,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Widget build(BuildContext context) {
     final reduceMotion = MediaQuery.of(context).disableAnimations;
     final controller = _controller;
-    final aspect = _aspects[_aspectIndex];
-    // Display aspect of the live camera (plugin docs: wrap CameraPreview
-    // in this aspect to avoid distortion). Without a camera, test preview
-    // uses a portrait 3:4 sensor, so the crop math still has a real ratio.
-    final nativeAspect = (controller != null && controller.value.isInitialized) ? controller.value.aspectRatio : 0.75;
+    final screenAspect = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
+    final aspectList = [..._aspects, (screenAspect, 'FULL')];
+    final aspect = aspectList[_aspectIndex];
+    final maxPhotoHeight = MediaQuery.of(context).size.height * 0.62;
+    final fullPhotoWidth = MediaQuery.of(context).size.width - 16;
+    final photoWidth = fullPhotoWidth < maxPhotoHeight * aspect.$1 ? fullPhotoWidth : maxPhotoHeight * aspect.$1;
     final tone = (_exposure.abs() * 100).round().toString().padLeft(2, '0');
     final color = (_temp.abs() * 100).round().toString().padLeft(2, '0');
     final palette = (_lutIntensity * 100).round().toString();
@@ -510,12 +599,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                     ),
                   ),
                 ),
-                Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 8),
-                  child: Container(
-                    decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), border: Border.all(color: Colors.white24)),
-                    child: AspectRatio(
-                      aspectRatio: aspect.$1,
+                Center(
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    child: Container(
+                      decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), border: Border.all(color: Colors.white24)),
+                      child: SizedBox(
+                        width: photoWidth,
+                        height: photoWidth / aspect.$1,
                       child: GestureDetector(
                         onDoubleTap: () => setState(() => _grid = !_grid),
                         onScaleStart: (_) => _zoomBase = _zoomLevel,
@@ -549,11 +640,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                 final blur = _menuController.value * 15 + (_showAspectOverlay ? 12 : 0);
                                 Widget preview;
                                 if (widget.testPreview != null) {
-                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: SizedBox(width: 100, height: 100 / nativeAspect, child: widget.testPreview!)));
+                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: SizedBox(width: 100, height: 100 / 0.75, child: widget.testPreview!)));
                                 } else if (_error != null) {
                                   preview = Center(child: Padding(padding: const EdgeInsets.all(24), child: Text(_error!, textAlign: TextAlign.center)));
                                 } else if (controller != null && controller.value.isInitialized) {
-                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: SizedBox(width: 100, height: 100 / nativeAspect, child: CameraPreview(controller))));
+                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: CameraPreview(controller)));
                                 } else {
                                   preview = const Center(child: CircularProgressIndicator());
                                 }
@@ -564,6 +655,19 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             if (_grid) const _GridOverlay(),
                             if (_countdown > 0)
                               Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.w500))),
+                            if (_recording)
+                              Positioned(
+                                top: 50,
+                                left: 0,
+                                right: 0,
+                                child: Center(
+                                  child: Container(
+                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                                    decoration: BoxDecoration(color: Colors.red.withValues(alpha: 0.85), borderRadius: BorderRadius.circular(16)),
+                                    child: Text('● REC ${_formatDuration(_recordElapsed)}', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500)),
+                                  ),
+                                ),
+                              ),
                             Positioned(
                               top: 10,
                               left: 0,
@@ -649,7 +753,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                               top: 10,
                               left: 10,
                               child: GestureDetector(
-                                onTap: () { if (_cameras.length > 1) _startCamera((_cameraIndex + 1) % _cameras.length); },
+                                onTap: () { if (_recording) return; if (_cameras.length > 1) _startCamera((_cameraIndex + 1) % _cameras.length); },
                                 child: Container(width: 36, height: 36, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
                               ),
                             ),
@@ -659,6 +763,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                       ),
                     ),
                   ),
+                ),
                 ),
                 AnimatedSwitcher(
                   duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 400),
@@ -762,12 +867,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                         height: 76,
                                         decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Color(0xFF8A7A5A), width: 4)),
                                         child: Center(
-                                          child: Container(
-                                            width: 62,
-                                            height: 62,
-                                            decoration: BoxDecoration(shape: BoxShape.circle, color: _busy ? Colors.white24 : Color(0xFFF2F2F7)),
-                                            child: _busy ? const Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator(strokeWidth: 3)) : null,
-                                          ),
+                                          child: _recording
+                                              ? Container(width: 40, height: 40, decoration: BoxDecoration(color: Colors.red, borderRadius: BorderRadius.circular(8)))
+                                              : Container(
+                                                  width: 62,
+                                                  height: 62,
+                                                  decoration: BoxDecoration(shape: BoxShape.circle, color: _busy ? Colors.white24 : (_videoMode ? Colors.red : Color(0xFFF2F2F7))),
+                                                  child: _busy ? const Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator(strokeWidth: 3)) : null,
+                                                ),
                                         ),
                                       ),
                                     ),
@@ -804,15 +911,20 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     Row(
                                       mainAxisAlignment: MainAxisAlignment.center,
                                       children: [
-                                        TextButton(onPressed: () => setState(() {
+                                        TextButton(onPressed: () { if (_recording) return; setState(() {
                                           _videoMode = false;
                                           if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                        }), child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
-                                        TextButton(onPressed: () => setState(() {
+                                        }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                        TextButton(onPressed: () { if (_recording) return; setState(() {
                                           _videoMode = true;
                                           if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                        }), child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                        }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
                                       ],
+                                    ),
+                                  if (_videoMode && !_showStrip)
+                                    const Padding(
+                                      padding: EdgeInsets.only(bottom: 4),
+                                      child: Center(child: Text('Video saves unfiltered', style: TextStyle(color: Colors.white54, fontSize: 11))),
                                     ),
                                 ],
                               ),
@@ -829,14 +941,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                               child: Row(
                                 mainAxisAlignment: MainAxisAlignment.center,
                                 children: [
-                                  TextButton(onPressed: () => setState(() {
+                                  TextButton(onPressed: () { if (_recording) return; setState(() {
                                     _videoMode = false;
                                     if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                  }), child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
-                                  TextButton(onPressed: () => setState(() {
+                                  }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontWeight: _videoMode ? FontWeight.normal : FontWeight.bold))),
+                                  TextButton(onPressed: () { if (_recording) return; setState(() {
                                     _videoMode = true;
                                     if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                  }), child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
+                                  }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontWeight: _videoMode ? FontWeight.bold : FontWeight.normal))),
                                 ],
                               ),
                             ),
@@ -918,11 +1030,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     }
                                   }
                                 }, active: _flash),
-                                _menuItem('LIVE', Icons.play_circle_outline, () => setState(() {
+                                _menuItem('LIVE', Icons.play_circle_outline, () { if (_recording) return; setState(() {
                                   _videoMode = !_videoMode;
                                   if (_videoMode && _filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
                                   if (!_videoMode && _filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                }), active: _videoMode),
+                                }); }, active: _videoMode),
                                 _menuItem('TIMER', Icons.timer, () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0), active: _timerSeconds > 0),
                               ],
                             ),
@@ -1503,7 +1615,7 @@ class AlbumPage extends StatefulWidget {
 class _AlbumPageState extends State<AlbumPage> {
   Future<List<File>> _files() async {
     final dir = await _galleryDir();
-    final list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg')).toList();
+    final list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg') || f.path.toLowerCase().endsWith('.mp4')).toList();
     list.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
     return list;
   }
@@ -1529,6 +1641,19 @@ class _AlbumPageState extends State<AlbumPage> {
             itemCount: files.length,
             itemBuilder: (context, i) {
               final file = files[i];
+              final isVideo = file.path.toLowerCase().endsWith('.mp4');
+              if (isVideo) {
+                return GestureDetector(
+                  onTap: () async {
+                    final deleted = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => VideoPlayerPage(file: file)));
+                    if (deleted == true && context.mounted) setState(() {});
+                  },
+                  child: Container(
+                    color: Colors.black54,
+                    child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
+                  ),
+                );
+              }
               return GestureDetector(
                 onTap: () => showDialog<void>(
                   context: context,
@@ -1557,6 +1682,71 @@ class _AlbumPageState extends State<AlbumPage> {
             },
           );
         },
+      ),
+    );
+  }
+}
+
+class VideoPlayerPage extends StatefulWidget {
+  const VideoPlayerPage({super.key, required this.file});
+  final File file;
+  @override
+  State<VideoPlayerPage> createState() => _VideoPlayerPageState();
+}
+
+class _VideoPlayerPageState extends State<VideoPlayerPage> {
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.file(widget.file);
+    _controller.initialize().then((_) {
+      if (mounted) {
+        setState(() => _ready = true);
+        _controller.play();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Scaffold(
+      appBar: AppBar(
+        title: const Text('Video'),
+        backgroundColor: Colors.black,
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.delete, color: Colors.redAccent),
+            onPressed: () async {
+              await widget.file.delete();
+              if (context.mounted) Navigator.of(context).pop(true);
+            },
+          ),
+        ],
+      ),
+      backgroundColor: Colors.black,
+      body: Center(
+        child: _ready
+            ? GestureDetector(
+                onTap: () {
+                  if (_controller.value.isPlaying) {
+                    _controller.pause();
+                  } else {
+                    _controller.play();
+                  }
+                  setState(() {});
+                },
+                child: AspectRatio(aspectRatio: _controller.value.aspectRatio, child: VideoPlayer(_controller)),
+              )
+            : const CircularProgressIndicator(),
       ),
     );
   }
