@@ -4,6 +4,7 @@ import 'dart:ui' as ui;
 
 import 'package:camera/camera.dart';
 import 'package:image/image.dart' as img;
+import 'package:flutter/foundation.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -93,13 +94,40 @@ class LiquidGlassContainer extends StatelessWidget {
           decoration: BoxDecoration(
             borderRadius: BorderRadius.circular(borderRadius),
             color: Colors.white.withValues(alpha: opacity),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.2), width: 1.5),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.25), width: 1.5),
           ),
-          child: child,
+          child: Stack(
+            children: [
+              // Top gloss: a specular highlight that makes the panel read as
+              // liquid glass, not just frosted blur. Cheap gradient, no blur.
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(borderRadius),
+                    gradient: LinearGradient(
+                      begin: Alignment.topCenter,
+                      end: Alignment.center,
+                      colors: [Colors.white.withValues(alpha: 0.18), Colors.white.withValues(alpha: 0.0)],
+                    ),
+                  ),
+                ),
+              ),
+              child,
+            ],
+          ),
         ),
       ),
     );
   }
+}
+
+// Thumb processing on an isolate, so the main thread never blocks while
+// thumbs are built. That was a major cause of picker first-open and scroll
+// lag: 39 filters at 256x256 on the UI thread, during navigation.
+Uint8List _thumbIsolateJob(Map<String, Object> job) {
+  final bytes = job['bytes'] as Uint8List;
+  final index = job['index'] as int;
+  return processPhotoBytes(bytes, RetroFilter.values[index]);
 }
 
 Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, VoidCallback? onLongPress}) {
@@ -125,9 +153,9 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 // behind it also shows through, then the user's
                 // LiquidGlassContainer over it, with the before detailed
                 // coloured icon centred in it, concentric, for every filter.
-                Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFFE91E63), Color(0xFF4CAF50), Color(0xFF00BCD4)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
+                Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF2A2A2A), Color(0xFF000000)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
                 if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
-                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.1, child: Center(child: _filterIcon(filter, 36)))),
+                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 12, opacity: 0.1, child: Center(child: _filterIcon(filter, 36)))),
               ],
             )),
           ),
@@ -158,14 +186,14 @@ class _PickerPageState extends State<PickerPage> {
     _loadThumbs();
   }
 
-  // Thumbs load one filter at a time, after the first frame, so opening the
-  // picker does not block the UI thread and stutter scrolling or the
-  // camera. Glass cards show their gradient until a thumb is ready.
+  // Thumbs load one filter at a time, on an isolate, after the first frame,
+  // so opening the picker and scrolling never block the UI thread.
+  // Glass cards show their dark base until a thumb is ready.
   Future<void> _loadThumbs() async {
     final sample = _samplePhotoBytes();
     for (final f in RetroFilter.values) {
       try {
-        final thumb = await Future(() => processPhotoBytes(sample, f));
+        final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
         if (!mounted) return;
         setState(() => _thumbs[f] = thumb);
       } catch (_) {}
@@ -209,7 +237,10 @@ class _PickerPageState extends State<PickerPage> {
       ),
       body: Stack(
         children: [
-          Positioned.fill(child: Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Colors.purple, Colors.orangeAccent], begin: Alignment.topLeft, end: Alignment.bottomRight)))),
+          Positioned.fill(child: Container(color: Colors.black)),
+          Positioned(top: -80, right: -80, child: Container(width: 320, height: 320, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0xFF0A3A5A), Color(0x000A3A5A)])))),
+          Positioned(top: 200, left: -100, child: Container(width: 280, height: 280, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0x55FFD54A), Color(0x00FFD54A)])))),
+          Positioned(bottom: -60, left: 80, child: Container(width: 260, height: 260, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0x3300BCD4), Color(0x0000BCD4)])))),
           ListView(
                   physics: const BouncingScrollPhysics(),
         children: [
@@ -230,7 +261,7 @@ class _PickerPageState extends State<PickerPage> {
                 child: LiquidGlassContainer(
                 borderRadius: 28,
                 blur: 20,
-                opacity: 0.15,
+                opacity: 0.12,
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Column(
@@ -330,7 +361,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     final sample = _samplePhotoBytes();
     for (final f in RetroFilter.values) {
       try {
-        final thumb = await Future(() => processPhotoBytes(sample, f));
+        final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
         if (!mounted) return;
         setState(() => _thumbs[f] = thumb);
       } catch (_) {}
@@ -370,10 +401,26 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
+  Future<void> _restartCamera() async {
+    if (!mounted) return;
+    setState(() {
+      _controller = null;
+      _error = null;
+    });
+    await _initCamera();
+    if (mounted && _controller != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Camera restarted: ${_cameras[_cameraIndex].name}')));
+    }
+  }
+
   Future<void> _startCamera(int index) async {
     final old = _controller;
     await old?.dispose();
-    final controller = CameraController(_cameras[index], ResolutionPreset.high, enableAudio: true);
+    // Medium, no audio for preview: high + audio is the most demanding
+    // CameraX combination, and on Darren's phone the high preview texture
+    // stayed black even though initialize reported success. Video in this
+    // build is therefore silent, but visible, which is better than black.
+    final controller = CameraController(_cameras[index], ResolutionPreset.medium, enableAudio: false);
     try {
       await controller.initialize();
       await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
@@ -634,6 +681,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                           ),
                         ),
                         Align(
+                          alignment: Alignment.centerLeft,
+                          child: IconButton(tooltip: 'Restart camera', icon: Icon(Icons.refresh, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: _restartCamera),
+                        ),
+                        Align(
                           alignment: Alignment.centerRight,
                           child: IconButton(tooltip: 'Controls', icon: Icon(Icons.grid_on, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: () => _setMenu(!_showMenu)),
                         ),
@@ -705,12 +756,27 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   );
                                 } else if (controller != null && controller.value.isInitialized) {
                                   // Live camera is a native texture, not Flutter-drawn content.
-                                  // ColorFiltered and ImageFiltered are not reliable over it
-                                  // on Android with Impeller and can render black, so the live
-                                  // preview runs unfiltered. The chosen filter still applies
-                                  // to captured photos, Darkroom, and picker thumbs, which are
-                                  // Flutter images and filter correctly.
-                                  preview = FittedBox(fit: BoxFit.cover, child: CameraPreview(controller));
+                                  // No filter, no FittedBox, no transform over it: FittedBox
+                                  // scaling a Texture can render black on Android with
+                                  // Impeller, which is the remaining explanation for v29
+                                  // staying black after ColorFiltered was removed. Cover
+                                  // sizing is done with plain SizedBox dimensions only,
+                                  // cropped by the photo area ClipRRect, so no warp.
+                                  // The chosen filter still applies to captured photos,
+                                  // Darkroom, and picker thumbs, which are Flutter images.
+                                  final sensorAspect = controller.value.aspectRatio;
+                                  final previewAspect = sensorAspect == 0 ? aspect.$1 : 1 / sensorAspect;
+                                  final photoHeight = photoWidth / aspect.$1;
+                                  final double pw;
+                                  final double ph;
+                                  if (previewAspect >= aspect.$1) {
+                                    ph = photoHeight;
+                                    pw = photoHeight * previewAspect;
+                                  } else {
+                                    pw = photoWidth;
+                                    ph = photoWidth / previewAspect;
+                                  }
+                                  preview = Center(child: SizedBox(width: pw, height: ph, child: CameraPreview(controller)));
                                 } else {
                                   preview = const Center(child: CircularProgressIndicator());
                                 }
