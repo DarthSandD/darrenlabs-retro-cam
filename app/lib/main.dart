@@ -756,14 +756,21 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   );
                                 } else if (controller != null && controller.value.isInitialized) {
                                   // Live camera is a native texture, not Flutter-drawn content.
-                                  // No filter, no FittedBox, no transform over it: FittedBox
-                                  // scaling a Texture can render black on Android with
-                                  // Impeller, which is the remaining explanation for v29
-                                  // staying black after ColorFiltered was removed. Cover
-                                  // sizing is done with plain SizedBox dimensions only,
-                                  // cropped by the photo area ClipRRect, so no warp.
-                                  // The chosen filter still applies to captured photos,
-                                  // Darkroom, and picker thumbs, which are Flutter images.
+                                  // No FittedBox over it: FittedBox scaling a Texture can
+                                  // render black on Android with Impeller, which is the
+                                  // remaining explanation for v29 staying black after
+                                  // ColorFiltered was removed. Cover sizing is done with
+                                  // OverflowBox, not Center+SizedBox: Center inside a
+                                  // Stack that forces fill can clamp the preview to the
+                                  // photo box instead of letting it overflow and be
+                                  // cropped, which stretches the sensor image to the
+                                  // photo aspect. That was the v30 warp. OverflowBox
+                                  // explicitly allows the preview to be larger than the
+                                  // photo box, cropped by the photo area ClipRRect,
+                                  // so no warp. Filter colour is restored here, without
+                                  // FittedBox: if this goes black again on phone, the
+                                  // filter matrix itself is the black cause, and v32
+                                  // will revert to unfiltered live preview.
                                   final sensorAspect = controller.value.aspectRatio;
                                   final previewAspect = sensorAspect == 0 ? aspect.$1 : 1 / sensorAspect;
                                   final photoHeight = photoWidth / aspect.$1;
@@ -776,7 +783,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     pw = photoWidth;
                                     ph = photoWidth / previewAspect;
                                   }
-                                  preview = Center(child: SizedBox(width: pw, height: ph, child: CameraPreview(controller)));
+                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: pw, maxHeight: ph, alignment: Alignment.center, child: CameraPreview(controller)));
                                 } else {
                                   preview = const Center(child: CircularProgressIndicator());
                                 }
