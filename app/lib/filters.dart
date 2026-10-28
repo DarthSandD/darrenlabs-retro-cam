@@ -886,3 +886,50 @@ List<double> livePreviewMatrix(
   }
   return m;
 }
+
+/// FFmpeg filter chain for recorded video, approximating _colourPass
+/// with the same per-filter parameters, so a video saved in Video mode
+/// looks like the filtered live preview instead of raw camera output.
+/// This is an approximation, not a pixel-identical copy of the photo
+/// path: it has no per-pixel grain seed, no frame borders, and no
+/// Darkroom post effects (light leak, dust, prism, fisheye, starburst).
+/// LUT intensity scales every effect toward the original, so 0 means
+/// no filter and 1 means the full filter. Grain and vignette are
+/// included, VHS gets horizontal scanlines, mono filters get
+/// saturation 0 through eq. Used only to build the ffmpeg -vf string;
+/// it never runs ffmpeg itself, so it is safe to unit test.
+String ffmpegVideoFilter(
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  double saturationAdjust = 0,
+  double lutIntensity = 1.0,
+}) {
+  final params = _params[filter]!;
+  final lut = lutIntensity.clamp(0.0, 1.0);
+  final sat = (1 + (params.saturation + saturationAdjust - 1) * lut).clamp(0.0, 2.0);
+  // Fade pulls values toward mid grey: model it as a contrast pull
+  // toward 1 plus a small brightness lift toward 32/255.
+  final fade = params.fade * lut;
+  final contrast = (1 + (params.contrast - 1) * lut) * (1 - fade);
+  final bright = ((params.brightness + exposureAdjust * 20) * lut + fade * 32) / 255;
+  final temp = (params.temp + tempAdjust) * lut;
+  final tint = tintAdjust * lut;
+  String num(double v) => v.toStringAsFixed(3);
+  final parts = <String>[
+    'eq=brightness=${num(bright.clamp(-1.0, 1.0))}:contrast=${num(contrast.clamp(0.0, 2.0))}:saturation=${num(sat)}',
+    'colorbalance=rs=${num((temp * 0.08 + tint * 0.03).clamp(-1.0, 1.0))}:gs=${num((-tint * 0.06).clamp(-1.0, 1.0))}:bs=${num((-temp * 0.08 + tint * 0.03).clamp(-1.0, 1.0))}',
+  ];
+  if (params.vignette * lut >= 0.18) {
+    parts.add('vignette');
+  }
+  final grain = (params.grain * lut).round();
+  if (grain >= 1) {
+    parts.add('noise=alls=$grain:allf=t');
+  }
+  if (filter == RetroFilter.vhsLook) {
+    parts.add('drawgrid=x=0:y=0:w=iw:h=3:t=1:c=black@0.15');
+  }
+  return parts.join(',');
+}

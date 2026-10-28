@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:convert';
 import 'dart:io';
 import 'dart:ui' as ui;
 
@@ -12,6 +13,9 @@ import 'package:image_picker/image_picker.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:flutter_displaymode/flutter_displaymode.dart';
+import 'package:ffmpeg_kit_flutter_new/ffmpeg_kit.dart';
+import 'package:ffmpeg_kit_flutter_new/return_code.dart';
+import 'package:gal/gal.dart';
 import 'package:video_player/video_player.dart';
 
 import 'camera_icons.dart';
@@ -57,6 +61,142 @@ Future<Directory> _galleryDir() async {
   return dir;
 }
 
+/// Save a copy to the phone's Photos library (MediaStore, album
+/// Camellia), so a saved photo or video shows up in the phone gallery
+/// immediately instead of living only inside Camellia's private
+/// documents folder. Never throws: a gallery failure must not lose
+/// the in-app save, which already happened before this is called.
+Future<bool> _savePhotoToPhoneGallery(Uint8List bytes, String name) async {
+  try {
+    await Gal.putImageBytes(bytes, name: name, album: 'Camellia');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+Future<bool> _saveVideoToPhoneGallery(String path) async {
+  try {
+    await Gal.putVideo(path, album: 'Camellia');
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+/// Apply the recorded filter to a video file with ffmpeg, writing to
+/// [outputPath]. Returns true only when ffmpeg succeeded and the
+/// output file exists. On any failure the caller keeps the original
+/// unfiltered file, so a filter failure never loses a recording.
+Future<bool> _applyVideoFilter(
+  String inputPath,
+  String outputPath,
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  double saturationAdjust = 0,
+  double lutIntensity = 1.0,
+}) async {
+  try {
+    final session = await FFmpegKit.executeWithArguments([
+      '-y',
+      '-i',
+      inputPath,
+      '-vf',
+      ffmpegVideoFilter(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lutIntensity),
+      '-c:v',
+      'libx264',
+      '-preset',
+      'veryfast',
+      '-crf',
+      '23',
+      '-pix_fmt',
+      'yuv420p',
+      '-an',
+      outputPath,
+    ]);
+    final rc = await session.getReturnCode();
+    return ReturnCode.isSuccess(rc) && await File(outputPath).exists();
+  } catch (_) {
+    return false;
+  }
+}
+
+String _baseName(File file) => file.path.split('/').last;
+
+/// Capture time for sorting: the millis embedded in Camellia's own
+/// filenames (for example retro_123456789.jpg), falling back
+/// to the file's modified time for anything without that pattern.
+int capturedMillis(File file) {
+  final match = RegExp(r'_(\d+)\.').firstMatch(_baseName(file));
+  final parsed = match == null ? null : int.tryParse(match.group(1)!);
+  if (parsed != null) return parsed;
+  try {
+    return file.statSync().modified.millisecondsSinceEpoch;
+  } catch (_) {
+    return 0;
+  }
+}
+
+Future<Set<String>> _loadFavoriteNames() async {
+  try {
+    final dir = await _galleryDir();
+    final file = File('${dir.path}/favorites.json');
+    if (!await file.exists()) return {};
+    final decoded = jsonDecode(await file.readAsString());
+    if (decoded is List) return decoded.whereType<String>().toSet();
+  } catch (_) {}
+  return {};
+}
+
+Future<void> _saveFavoriteNames(Set<String> names) async {
+  try {
+    final dir = await _galleryDir();
+    await File('${dir.path}/favorites.json').writeAsString(jsonEncode(names.toList()));
+  } catch (_) {}
+}
+
+/// REC timer that updates only itself, once a second. The old code
+/// called setState on the whole viewfinder every second while
+/// recording, rebuilding the live preview tree, the strip, and the
+/// bottom panel for a two-digit clock. That rebuild storm during
+/// recording is one of the remaining jitter sources.
+class _RecTimer extends StatefulWidget {
+  const _RecTimer({required this.start});
+  final DateTime start;
+  @override
+  State<_RecTimer> createState() => _RecTimerState();
+}
+
+class _RecTimerState extends State<_RecTimer> {
+  Timer? _timer;
+  Duration _elapsed = Duration.zero;
+
+  @override
+  void initState() {
+    super.initState();
+    _timer = Timer.periodic(const Duration(seconds: 1), (_) {
+      if (mounted) setState(() => _elapsed = DateTime.now().difference(widget.start));
+    });
+  }
+
+  @override
+  void dispose() {
+    _timer?.cancel();
+    super.dispose();
+  }
+
+  String get _text {
+    final m = _elapsed.inMinutes.remainder(60).toString().padLeft(2, '0');
+    final s = _elapsed.inSeconds.remainder(60).toString().padLeft(2, '0');
+    return '● REC $m:$s';
+  }
+
+  @override
+  Widget build(BuildContext context) => Text(_text, style: const TextStyle(color: Colors.white, fontSize: 12, fontWeight: FontWeight.bold));
+}
+
 const _categories = ['Vintage 135', 'Vintage 120', 'Inst collection', 'Digital', 'Video looks'];
 
 Uint8List _samplePhotoBytes() {
@@ -79,44 +219,127 @@ Widget _filterIcon(RetroFilter filter, double size) => newCameraIcon(filter, siz
 /// semi-transparent white, and a subtle white border to catch the light.
 /// Values match his code: blur 20, opacity 0.1, border white 0.2 at 1.5.
 /// withValues is used instead of the deprecated withOpacity, same values.
-class LiquidGlassContainer extends StatelessWidget {
+class LiquidGlassContainer extends StatefulWidget {
   final Widget child;
   final double borderRadius;
   final double blur;
   final double opacity;
-  const LiquidGlassContainer({super.key, required this.child, this.borderRadius = 20.0, this.blur = 20.0, this.opacity = 0.1});
+  // Warp uses a real fragment shader through ImageFilter.shader, so the
+  // backdrop behind the panel is actually bent, not just blurred. Small
+  // picker cards pass warp: false, because 39 shader filters would cost
+  // scroll performance for a bend nobody can see at 64px, and the section
+  // panel behind them still warps.
+  final bool warp;
+  const LiquidGlassContainer({super.key, required this.child, this.borderRadius = 20.0, this.blur = 25.0, this.opacity = 0.25, this.warp = true});
+  @override
+  State<LiquidGlassContainer> createState() => _LiquidGlassContainerState();
+}
+
+class _LiquidGlassContainerState extends State<LiquidGlassContainer> {
+  static ui.FragmentProgram? _program;
+  static bool _loadFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.warp && _program == null && !_loadFailed) {
+      ui.FragmentProgram.fromAsset('shaders/liquid_glass.frag').then((program) {
+        if (mounted) {
+          setState(() => _program = program);
+        } else {
+          _program = program;
+        }
+      }).catchError((_) {
+        _loadFailed = true;
+      });
+    }
+  }
+
+  ui.ImageFilter _filter(Size size) {
+    // Fallback is the old blur glass: if the shader program never loads,
+    // or this backend cannot run ImageFilter.shader (it needs Impeller),
+    // the panel still renders, just without the bend.
+    final program = _program;
+    if (!widget.warp || program == null) {
+      return ui.ImageFilter.blur(sigmaX: widget.blur, sigmaY: widget.blur);
+    }
+    try {
+      final shader = program.fragmentShader();
+      shader.getUniformFloat('u_radius').set(widget.borderRadius);
+      // Bend scales with panel height, capped, so a 36px pill does not
+      // bend harder than a wide bar.
+      shader.getUniformFloat('u_warp').set((size.height * 0.25).clamp(6.0, 16.0));
+      shader.getUniformFloat('u_blur').set(2.0);
+      return ui.ImageFilter.shader(shader);
+    } catch (_) {
+      return ui.ImageFilter.blur(sigmaX: widget.blur, sigmaY: widget.blur);
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     return ClipRRect(
-      borderRadius: BorderRadius.circular(borderRadius),
-      child: BackdropFilter(
-        filter: ui.ImageFilter.blur(sigmaX: blur, sigmaY: blur),
-        child: Container(
+      borderRadius: BorderRadius.circular(widget.borderRadius),
+      child: LayoutBuilder(
+        builder: (context, constraints) {
+          final size = Size(constraints.maxWidth, constraints.maxHeight);
+          return BackdropFilter(
+            filter: _filter(size),
+            child: Container(
           decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(borderRadius),
-            color: Colors.white.withValues(alpha: opacity),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.25), width: 1.5),
+            borderRadius: BorderRadius.circular(widget.borderRadius),
+            // Dock-style liquid glass, from Darren's reference: dark,
+            // clear, smoky, not light frosted. A dark tint, so the
+            // background shows through but darker, a bright thin rim,
+            // a strong top gloss, and a darker bottom edge for lens
+            // depth. The warp itself now comes from the fragment
+            // shader in the BackdropFilter above, not from this tint.
+            gradient: LinearGradient(
+              begin: Alignment.topCenter,
+              end: Alignment.bottomCenter,
+              colors: [
+                Colors.black.withValues(alpha: widget.opacity - 0.05),
+                Colors.black.withValues(alpha: widget.opacity + 0.10),
+              ],
+            ),
+            border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1.0),
           ),
           child: Stack(
             children: [
-              // Top gloss: a specular highlight that makes the panel read as
-              // liquid glass, not just frosted blur. Cheap gradient, no blur.
+              // Top gloss: a specular highlight along the top edge,
+              // the bright rim that makes the panel read as glass.
               Positioned.fill(
                 child: Container(
                   decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(borderRadius),
+                    borderRadius: BorderRadius.circular(widget.borderRadius),
                     gradient: LinearGradient(
                       begin: Alignment.topCenter,
                       end: Alignment.center,
-                      colors: [Colors.white.withValues(alpha: 0.18), Colors.white.withValues(alpha: 0.0)],
+                      colors: [Colors.white.withValues(alpha: 0.35), Colors.white.withValues(alpha: 0.0)],
                     ),
                   ),
                 ),
               ),
-              child,
+              // Bottom shade: the darker lower edge of the lens, so
+              // the panel has depth instead of a flat tint.
+              Positioned.fill(
+                child: Container(
+                  decoration: BoxDecoration(
+                    borderRadius: BorderRadius.circular(widget.borderRadius),
+                    gradient: LinearGradient(
+                      begin: Alignment.bottomCenter,
+                      end: Alignment.center,
+                      colors: [Colors.black.withValues(alpha: 0.20), Colors.black.withValues(alpha: 0.0)],
+                    ),
+                  ),
+                ),
+              ),
+              widget.child,
             ],
           ),
-        ),
+            ),
+          );
+        },
       ),
     );
   }
@@ -200,7 +423,7 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 // coloured icon centred in it, concentric, for every filter.
                 Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF2A2A2A), Color(0xFF000000)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
                 if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
-                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 12, opacity: 0.1, child: Center(child: _filterIcon(filter, 36)))),
+                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, child: Center(child: _filterIcon(filter, 36)))),
               ],
             )),
           ),
@@ -317,13 +540,13 @@ class _PickerPageState extends State<PickerPage> {
               child: RepaintBoundary(
                 child: LiquidGlassContainer(
                 borderRadius: 28,
-                blur: 20,
-                opacity: 0.12,
+                blur: 25,
+                opacity: 0.28,
                 child: Padding(
                   padding: const EdgeInsets.all(16),
                   child: Column(
                     children: [
-                      Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 0.5))),
+                      Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 0.5, color: Color(0xFFF2F2F7)))),
                       const SizedBox(height: 16),
                       Wrap(
                         alignment: WrapAlignment.center,
@@ -369,8 +592,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _videoMode = false;
   bool _recording = false;
   DateTime? _recordStart;
-  Duration _recordElapsed = Duration.zero;
-  Timer? _recordTimer;
+  late RetroFilter _recordFilter;
+  double _recordTemp = 0;
+  double _recordExposure = 0;
+  double _recordSaturation = 0;
+  double _recordLut = 1.0;
   bool _showStrip = false;
   late final AnimationController _menuController;
   late final AnimationController _shutterController;
@@ -408,7 +634,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   @override
   void initState() {
     super.initState();
-    _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 500));
+    _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 400));
     _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
     _loadThumbs();
@@ -504,7 +730,6 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   void dispose() {
     _menuController.dispose();
     _shutterController.dispose();
-    _recordTimer?.cancel();
     _controller?.dispose();
     _stripController.dispose();
     super.dispose();
@@ -551,12 +776,6 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     });
   }
 
-  String _formatDuration(Duration d) {
-    final m = d.inMinutes.remainder(60).toString().padLeft(2, '0');
-    final s = d.inSeconds.remainder(60).toString().padLeft(2, '0');
-    return '$m:$s';
-  }
-
   Future<void> _startRecording() async {
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized) return;
@@ -570,27 +789,42 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     setState(() {
       _recording = true;
       _recordStart = DateTime.now();
-      _recordElapsed = Duration.zero;
-    });
-    _recordTimer = Timer.periodic(const Duration(seconds: 1), (_) {
-      if (mounted && _recordStart != null) setState(() => _recordElapsed = DateTime.now().difference(_recordStart!));
+      _recordFilter = _filter;
+      _recordTemp = _temp;
+      _recordExposure = _exposure;
+      _recordSaturation = _saturationAdjust;
+      _recordLut = _lutIntensity;
     });
   }
 
   Future<void> _stopRecording() async {
     final controller = _controller;
     if (controller == null) return;
-    _recordTimer?.cancel();
+    if (mounted) setState(() => _busy = true);
     try {
       final file = await controller.stopVideoRecording();
       final dir = await _galleryDir();
       final dest = File('${dir.path}/video_${DateTime.now().millisecondsSinceEpoch}.mp4');
       await File(file.path).copy(dest.path);
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Video saved to Album')));
+      final filtered = File('${dest.path}.filtered.mp4');
+      final ok = await _applyVideoFilter(dest.path, filtered.path, _recordFilter, tempAdjust: _recordTemp, exposureAdjust: _recordExposure, saturationAdjust: _recordSaturation, lutIntensity: _recordLut);
+      if (ok) {
+        await dest.delete();
+        await filtered.rename(dest.path);
+      } else if (await filtered.exists()) {
+        await filtered.delete();
+      }
+      final savedToPhotos = await _saveVideoToPhoneGallery(dest.path);
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Video saved to Album and Photos' : 'Video saved to Album')));
     } catch (e) {
       if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Video failed to save: $e')));
     }
-    if (mounted) setState(() => _recording = false);
+    if (mounted) {
+      setState(() {
+        _recording = false;
+        _busy = false;
+      });
+    }
   }
 
   Future<void> _capture() async {
@@ -874,7 +1108,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   child: Container(
                                     padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
                                     decoration: BoxDecoration(color: Colors.red.withValues(alpha: 0.85), borderRadius: BorderRadius.circular(16)),
-                                    child: Text('● REC ${_formatDuration(_recordElapsed)}', style: const TextStyle(color: Colors.white, fontSize: 13, fontWeight: FontWeight.w500)),
+                                    child: _RecTimer(start: _recordStart!),
                                   ),
                                 ),
                               ),
@@ -975,13 +1209,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   ),
                 ),
                 ),
-                // 300ms, not 400ms, so rapid section taps settle faster
+                // 250ms, not 300ms, so rapid section taps settle faster
                 // and do not stack long panel animations. Slide uses the
                 // switch curve directly: the old code applied sheetCurve
                 // twice (switchInCurve, then again in CurvedAnimation),
                 // which double-springs the slide and reads as jitter.
                 AnimatedSwitcher(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 250),
                   switchInCurve: sheetCurve,
                   switchOutCurve: sheetCurve,
                   transitionBuilder: (child, animation) => FadeTransition(
@@ -1139,14 +1373,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   if (_videoMode && !_showStrip)
                                     const Padding(
                                       padding: EdgeInsets.only(bottom: 4),
-                                      child: Center(child: Text('Video saves unfiltered', style: TextStyle(color: Colors.white54, fontSize: 11))),
+                                      child: Center(child: Text('Video saves with its filter applied', style: TextStyle(color: Colors.white54, fontSize: 11))),
                                     ),
                                 ],
                               ),
                             ),
                 ),
                 AnimatedSize(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 250),
                   curve: sheetCurve,
                   child: _showStrip
                       ? Column(
@@ -1549,8 +1783,9 @@ class _DarkroomPageState extends State<DarkroomPage> {
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
       await File('${dir.path}/$name').writeAsBytes(bytes);
+      final savedToPhotos = await _savePhotoToPhoneGallery(bytes, name.replaceAll('.jpg', ''));
       if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved to Album')));
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
       }
     } catch (e) {
       if (mounted) {
@@ -1736,10 +1971,12 @@ class _CollagePageState extends State<CollagePage> {
     }
     final collage = makeCollage(bytes);
     final dir = await _galleryDir();
-    await File('${dir.path}/collage_${DateTime.now().millisecondsSinceEpoch}.jpg').writeAsBytes(collage);
+    final collageName = 'collage_${DateTime.now().millisecondsSinceEpoch}.jpg';
+    await File('${dir.path}/$collageName').writeAsBytes(collage);
+    final savedToPhotos = await _savePhotoToPhoneGallery(collage, collageName.replaceAll('.jpg', ''));
     if (mounted) {
       setState(() => _result = collage);
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Collage saved to Album')));
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
     }
   }
 
@@ -1809,6 +2046,24 @@ class _CollagePageState extends State<CollagePage> {
   }
 }
 
+enum _GalleryFilter { all, photos, videos, favorites, collages }
+
+enum _GallerySort { added, captured }
+
+/// Camellia's own viewer gallery, in the shape of the reference
+/// library screen Darren sent: a full-bleed grid with the Library
+/// title and item count overlaid on the photos, Filter and Select
+/// as pill buttons top right, and a bottom pill bar switching
+/// between Library and Collections, plus search by capture date.
+/// The filter menu (sort by Date Added / Date Captured, filter by
+/// type), Select mode, and a full-screen viewer you can swipe
+/// through are kept underneath that look. The reference's iOS-only
+/// filters do not apply here, because this gallery holds only
+/// Camellia's own saves, not a shared phone library: Shared with
+/// You, Captured by Me, and Not in an Album have no meaning for a
+/// single app's folder, so the filters are All Items, Photos,
+/// Videos, Favorites, and Collages instead. Favorites are kept in
+/// favorites.json next to the photos, so they survive restarts.
 class AlbumPage extends StatefulWidget {
   const AlbumPage({super.key});
   @override
@@ -1816,75 +2071,692 @@ class AlbumPage extends StatefulWidget {
 }
 
 class _AlbumPageState extends State<AlbumPage> {
-  Future<List<File>> _files() async {
+  _GalleryFilter _filter = _GalleryFilter.all;
+  _GallerySort _sort = _GallerySort.added;
+  bool _newestFirst = true;
+  int _columns = 3;
+  bool _selectMode = false;
+  final Set<String> _selected = {};
+  Set<String> _favorites = {};
+  int _tab = 0;
+  bool _searchActive = false;
+  String _searchQuery = '';
+  final TextEditingController _searchController = TextEditingController();
+
+  @override
+  void dispose() {
+    _searchController.dispose();
+    super.dispose();
+  }
+
+  @override
+  void initState() {
+    super.initState();
+    _loadFavoriteNames().then((names) {
+      if (mounted) setState(() => _favorites = names);
+    });
+  }
+
+  Future<List<File>> _loadAllFiles() async {
     final dir = await _galleryDir();
-    final list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg') || f.path.toLowerCase().endsWith('.mp4')).toList();
-    list.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
+    var list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg') || f.path.toLowerCase().endsWith('.mp4')).toList();
+    list.sort((a, b) {
+      final av = _sort == _GallerySort.added ? a.statSync().modified.millisecondsSinceEpoch : capturedMillis(a);
+      final bv = _sort == _GallerySort.added ? b.statSync().modified.millisecondsSinceEpoch : capturedMillis(b);
+      return _newestFirst ? bv.compareTo(av) : av.compareTo(bv);
+    });
     return list;
+  }
+
+  List<File> _applyFilter(List<File> all) {
+    var list = all.where((f) {
+      final name = _baseName(f);
+      final isVideo = f.path.toLowerCase().endsWith('.mp4');
+      switch (_filter) {
+        case _GalleryFilter.all:
+          return true;
+        case _GalleryFilter.photos:
+          return !isVideo;
+        case _GalleryFilter.videos:
+          return isVideo;
+        case _GalleryFilter.favorites:
+          return _favorites.contains(name);
+        case _GalleryFilter.collages:
+          return name.startsWith('collage_');
+      }
+    }).toList();
+    if (_searchQuery.isNotEmpty) {
+      final q = _searchQuery.toLowerCase();
+      list = list.where((f) {
+        final d = DateTime.fromMillisecondsSinceEpoch(capturedMillis(f));
+        final date = '${d.year}-${d.month.toString().padLeft(2, '0')}-${d.day.toString().padLeft(2, '0')}';
+        return date.contains(q) || _baseName(f).toLowerCase().contains(q);
+      }).toList();
+    }
+    return list;
+  }
+
+  String _filterLabel() {
+    switch (_filter) {
+      case _GalleryFilter.all:
+        return 'All Items';
+      case _GalleryFilter.photos:
+        return 'Photos';
+      case _GalleryFilter.videos:
+        return 'Videos';
+      case _GalleryFilter.favorites:
+        return 'Favorites';
+      case _GalleryFilter.collages:
+        return 'Collages';
+    }
+  }
+
+  Future<void> _openFilterMenu() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: Colors.black,
+      builder: (context) {
+        Widget item(String label, bool active, VoidCallback onTap) {
+          return ListTile(
+            title: Text(label),
+            trailing: active ? const Icon(Icons.check, color: Colors.amber) : null,
+            onTap: () {
+              Navigator.of(context).pop();
+              onTap();
+            },
+          );
+        }
+
+        return SafeArea(
+          child: ListView(
+            shrinkWrap: true,
+            children: [
+              const Padding(padding: EdgeInsets.fromLTRB(16, 16, 16, 4), child: Text('Filter', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold))),
+              item('Date Added', _sort == _GallerySort.added, () => setState(() => _sort = _GallerySort.added)),
+              item('Date Captured', _sort == _GallerySort.captured, () => setState(() => _sort = _GallerySort.captured)),
+              const Divider(color: Colors.white24),
+              item('All Items', _filter == _GalleryFilter.all, () => setState(() => _filter = _GalleryFilter.all)),
+              item('Photos', _filter == _GalleryFilter.photos, () => setState(() => _filter = _GalleryFilter.photos)),
+              item('Videos', _filter == _GalleryFilter.videos, () => setState(() => _filter = _GalleryFilter.videos)),
+              item('Favorites', _filter == _GalleryFilter.favorites, () => setState(() => _filter = _GalleryFilter.favorites)),
+              item('Collages', _filter == _GalleryFilter.collages, () => setState(() => _filter = _GalleryFilter.collages)),
+              const Divider(color: Colors.white24),
+              const Padding(padding: EdgeInsets.fromLTRB(16, 4, 16, 4), child: Text('View Options', style: TextStyle(color: Colors.white70))),
+              item('Grid: 3 across', _columns == 3, () => setState(() => _columns = 3)),
+              item('Grid: 4 across', _columns == 4, () => setState(() => _columns = 4)),
+              item('Newest first', _newestFirst, () => setState(() => _newestFirst = true)),
+              item('Oldest first', !_newestFirst, () => setState(() => _newestFirst = false)),
+              const Divider(color: Colors.white24),
+              item('Remove Filter', _filter == _GalleryFilter.all && _sort == _GallerySort.added && _newestFirst && _columns == 3, () => setState(() {
+                    _filter = _GalleryFilter.all;
+                    _sort = _GallerySort.added;
+                    _newestFirst = true;
+                    _columns = 3;
+                  })),
+              const SizedBox(height: 16),
+            ],
+          ),
+        );
+      },
+    );
+    if (mounted) setState(() {});
   }
 
   @override
   Widget build(BuildContext context) {
     return Scaffold(
-      appBar: AppBar(title: const Text('Album'), backgroundColor: Colors.black),
+      backgroundColor: Colors.black,
       body: FutureBuilder<List<File>>(
-        future: _files(),
+        future: _loadAllFiles(),
         builder: (context, snap) {
           if (!snap.hasData) {
             return const Center(child: CircularProgressIndicator());
           }
-          final files = snap.data!;
-          if (files.isEmpty) {
-            return const Center(child: Text('No saved photos yet.\nTake one from a camera.', textAlign: TextAlign.center));
-          }
-          return GridView.builder(
-                  physics: const BouncingScrollPhysics(),
-            padding: const EdgeInsets.all(8),
-            gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: 3, crossAxisSpacing: 4, mainAxisSpacing: 4),
-            itemCount: files.length,
-            itemBuilder: (context, i) {
-              final file = files[i];
-              final isVideo = file.path.toLowerCase().endsWith('.mp4');
-              if (isVideo) {
-                return GestureDetector(
-                  onTap: () async {
-                    final deleted = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => VideoPlayerPage(file: file)));
-                    if (deleted == true && context.mounted) setState(() {});
-                  },
+          final all = snap.data!;
+          final files = _tab == 0 ? _applyFilter(all) : all;
+          final title = _tab == 1 ? 'Collections' : (_filter == _GalleryFilter.all ? 'Library' : _filterLabel());
+          final count = _tab == 1 ? all.length : files.length;
+          return Stack(
+            children: [
+              Positioned.fill(
+                child: _tab == 1
+                    ? _buildCollections(all)
+                    : files.isEmpty
+                        ? const Center(child: Text('No saved photos yet.\nTake one from a camera.', textAlign: TextAlign.center))
+                        : GridView.builder(
+                            physics: const BouncingScrollPhysics(),
+                            padding: EdgeInsets.zero,
+                            gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: _columns, crossAxisSpacing: 2, mainAxisSpacing: 2),
+                            itemCount: files.length,
+                            itemBuilder: (context, i) {
+                              final file = files[i];
+                              final name = _baseName(file);
+                              final isVideo = file.path.toLowerCase().endsWith('.mp4');
+                              final selected = _selected.contains(name);
+                              final favorite = _favorites.contains(name);
+                              return GestureDetector(
+                                onTap: () async {
+                                  if (_selectMode) {
+                                    setState(() {
+                                      if (selected) {
+                                        _selected.remove(name);
+                                      } else {
+                                        _selected.add(name);
+                                      }
+                                    });
+                                    return;
+                                  }
+                                  final changed = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => GalleryViewerPage(files: files, initialIndex: i)));
+                                  if (changed == true && context.mounted) {
+                                    final names = await _loadFavoriteNames();
+                                    if (context.mounted) setState(() => _favorites = names);
+                                  }
+                                },
+                                child: Stack(
+                                  fit: StackFit.expand,
+                                  children: [
+                                    if (isVideo)
+                                      Container(
+                                        color: Colors.black54,
+                                        child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
+                                      )
+                                    else
+                                      Image.file(file, fit: BoxFit.cover),
+                                    if (favorite) const Positioned(top: 4, right: 4, child: Icon(Icons.star, size: 18, color: Colors.amber)),
+                                    if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Color(0xFFF2F2F7))),
+                                  ],
+                                ),
+                              );
+                            },
+                          ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: IgnorePointer(
                   child: Container(
-                    color: Colors.black54,
-                    child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
+                    height: 190,
+                    decoration: const BoxDecoration(
+                      gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Color(0x99000000), Color(0x00000000)]),
+                    ),
                   ),
-                );
-              }
-              return GestureDetector(
-                onTap: () => showDialog<void>(
-                  context: context,
-                  builder: (_) => Dialog(
-                    backgroundColor: Colors.black,
+                ),
+              ),
+              Positioned(
+                top: 0,
+                left: 0,
+                right: 0,
+                child: SafeArea(
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(12, 4, 12, 0),
                     child: Column(
-                      mainAxisSize: MainAxisSize.min,
+                      crossAxisAlignment: CrossAxisAlignment.start,
                       children: [
-                        Image.file(file),
-                        TextButton(
-                          onPressed: () async {
-                            await file.delete();
-                            if (context.mounted) {
-                              Navigator.of(context).pop();
-                            }
-                            setState(() {});
-                          },
-                          child: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                        Row(
+                          children: [
+                            GestureDetector(
+                              onTap: () => Navigator.of(context).pop(),
+                              child: const LiquidGlassContainer(
+                                borderRadius: 18,
+                                blur: 20,
+                                child: SizedBox(width: 36, height: 36, child: Icon(Icons.chevron_left, color: Colors.white)),
+                              ),
+                            ),
+                            const Spacer(),
+                            GestureDetector(
+                              onTap: _openFilterMenu,
+                              child: const LiquidGlassContainer(
+                                borderRadius: 18,
+                                blur: 20,
+                                child: SizedBox(width: 36, height: 36, child: Icon(Icons.filter_list, color: Colors.white, size: 20)),
+                              ),
+                            ),
+                            const SizedBox(width: 8),
+                            GestureDetector(
+                              onTap: () => setState(() {
+                                _selectMode = !_selectMode;
+                                _selected.clear();
+                              }),
+                              child: LiquidGlassContainer(
+                                borderRadius: 20,
+                                blur: 20,
+                                child: Padding(
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+                                  child: Text(_selectMode ? 'Done' : 'Select', style: const TextStyle(color: Colors.white)),
+                                ),
+                              ),
+                            ),
+                          ],
                         ),
+                        const SizedBox(height: 8),
+                        if (_searchActive)
+                          LiquidGlassContainer(
+                            borderRadius: 20,
+                            blur: 20,
+                            child: Padding(
+                              padding: const EdgeInsets.symmetric(horizontal: 12),
+                              child: Row(
+                              children: [
+                                const Icon(Icons.search, color: Colors.white70, size: 20),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: TextField(
+                                    controller: _searchController,
+                                    autofocus: true,
+                                    style: const TextStyle(color: Colors.white),
+                                    decoration: const InputDecoration(hintText: 'Search by date, e.g. 2026-10-28', hintStyle: TextStyle(color: Colors.white54), border: InputBorder.none),
+                                    onChanged: (v) => setState(() => _searchQuery = v),
+                                  ),
+                                ),
+                                GestureDetector(
+                                  onTap: () => setState(() {
+                                    _searchActive = false;
+                                    _searchQuery = '';
+                                    _searchController.clear();
+                                  }),
+                                  child: const Icon(Icons.close, color: Colors.white70, size: 20),
+                                ),
+                              ],
+                              ),
+                            ),
+                          )
+                        else
+                          Padding(
+                            padding: const EdgeInsets.only(left: 4),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(title, style: const TextStyle(fontSize: 34, fontWeight: FontWeight.bold, color: Colors.white, shadows: [Shadow(color: Color(0x88000000), blurRadius: 8)])),
+                                Text('$count Items', style: const TextStyle(fontSize: 14, color: Colors.white70, shadows: [Shadow(color: Color(0x88000000), blurRadius: 8)])),
+                              ],
+                            ),
+                          ),
                       ],
                     ),
                   ),
                 ),
-                child: Image.file(file, fit: BoxFit.cover),
-              );
-            },
+              ),
+              if (_selectMode)
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      child: LiquidGlassContainer(
+                        borderRadius: 28,
+                        blur: 30,
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+                          child: Row(
+                            children: [
+                              Expanded(child: Text('${_selected.length} selected', textAlign: TextAlign.center, style: const TextStyle(color: Colors.white))),
+                            TextButton(
+                              onPressed: _selected.isEmpty
+                                  ? null
+                                  : () async {
+                                      final dir = await _galleryDir();
+                                      for (final name in _selected.toList()) {
+                                        final file = File('${dir.path}/$name');
+                                        if (await file.exists()) await file.delete();
+                                      }
+                                      final names = _favorites..removeAll(_selected);
+                                      await _saveFavoriteNames(names);
+                                      if (context.mounted) {
+                                        setState(() {
+                                          _favorites = names;
+                                          _selected.clear();
+                                          _selectMode = false;
+                                        });
+                                      }
+                                    },
+                              child: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
+                            ),
+                            TextButton(
+                              onPressed: _selected.isEmpty
+                                  ? null
+                                  : () async {
+                                      final dir = await _galleryDir();
+                                      var saved = 0;
+                                      for (final name in _selected) {
+                                        final file = File('${dir.path}/$name');
+                                        if (!await file.exists()) continue;
+                                        final ok = name.toLowerCase().endsWith('.mp4') ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), name.replaceAll('.jpg', '').replaceAll('.mp4', ''));
+                                        if (ok) saved++;
+                                      }
+                                      if (context.mounted) {
+                                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved $saved of ${_selected.length} to Photos')));
+                                        setState(() {
+                                          _selected.clear();
+                                          _selectMode = false;
+                                        });
+                                      }
+                                    },
+                              child: const Text('Save to Photos'),
+                            ),
+                          ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                )
+              else
+                Positioned(
+                  bottom: 0,
+                  left: 0,
+                  right: 0,
+                  child: SafeArea(
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                      child: Row(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          LiquidGlassContainer(
+                            borderRadius: 32,
+                            blur: 30,
+                            child: Padding(
+                              padding: const EdgeInsets.all(4),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  _bottomTab(Icons.photo_library, 'Library', _tab == 0, () => setState(() => _tab = 0)),
+                                  _bottomTab(Icons.folder, 'Collections', _tab == 1, () => setState(() => _tab = 1)),
+                                ],
+                              ),
+                            ),
+                          ),
+                          const SizedBox(width: 12),
+                          GestureDetector(
+                            onTap: () => setState(() {
+                              _tab = 0;
+                              _searchActive = true;
+                            }),
+                            child: const LiquidGlassContainer(
+                              borderRadius: 22,
+                              blur: 20,
+                              child: SizedBox(width: 44, height: 44, child: Icon(Icons.search, color: Colors.white)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+            ],
           );
         },
+      ),
+    );
+  }
+
+  Widget _bottomTab(IconData icon, String label, bool active, VoidCallback onTap) {
+    return GestureDetector(
+      onTap: onTap,
+      child: Container(
+        padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+        decoration: BoxDecoration(color: active ? Colors.white.withValues(alpha: 0.25) : Colors.transparent, borderRadius: BorderRadius.circular(24)),
+        child: Row(
+          children: [
+            Icon(icon, size: 20, color: active ? const Color(0xFF0A84FF) : Colors.white70),
+            const SizedBox(width: 6),
+            Text(label, style: TextStyle(color: active ? const Color(0xFF0A84FF) : Colors.white70)),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _buildCollections(List<File> all) {
+    final groups = <_GalleryFilter, String>{
+      _GalleryFilter.all: 'All Items',
+      _GalleryFilter.photos: 'Photos',
+      _GalleryFilter.videos: 'Videos',
+      _GalleryFilter.favorites: 'Favorites',
+      _GalleryFilter.collages: 'Collages',
+    };
+    return ListView(
+      physics: const BouncingScrollPhysics(),
+      padding: const EdgeInsets.fromLTRB(16, 190, 16, 120),
+      children: groups.entries.map((e) {
+        final items = _applyFilterFor(all, e.key);
+        final cover = items.isEmpty ? null : items.first;
+        final isVideo = cover != null && cover.path.toLowerCase().endsWith('.mp4');
+        return GestureDetector(
+          onTap: () => setState(() {
+            _filter = e.key;
+            _tab = 0;
+            _searchActive = false;
+            _searchQuery = '';
+            _searchController.clear();
+          }),
+          child: Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: LiquidGlassContainer(
+              borderRadius: 16,
+              blur: 25,
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: Row(
+                  children: [
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(12),
+                      child: SizedBox(
+                        width: 64,
+                        height: 64,
+                        child: cover == null
+                            ? Container(color: Colors.white12, child: const Icon(Icons.photo, color: Colors.white54))
+                            : isVideo
+                                ? Container(color: Colors.black54, child: const Center(child: Icon(Icons.play_circle_fill, color: Colors.white70)))
+                                : Image.file(cover, fit: BoxFit.cover),
+                      ),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(e.value, style: const TextStyle(fontSize: 17, fontWeight: FontWeight.w600, color: Color(0xFFF2F2F7))),
+                          Text('${items.length} Items', style: const TextStyle(color: Colors.white54)),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right, color: Colors.white54),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        );
+      }).toList(),
+    );
+  }
+
+  List<File> _applyFilterFor(List<File> all, _GalleryFilter filter) {
+    return all.where((f) {
+      final name = _baseName(f);
+      final isVideo = f.path.toLowerCase().endsWith('.mp4');
+      switch (filter) {
+        case _GalleryFilter.all:
+          return true;
+        case _GalleryFilter.photos:
+          return !isVideo;
+        case _GalleryFilter.videos:
+          return isVideo;
+        case _GalleryFilter.favorites:
+          return _favorites.contains(name);
+        case _GalleryFilter.collages:
+          return name.startsWith('collage_');
+      }
+    }).toList();
+  }
+}
+
+/// Full-screen viewer for one gallery item, with swipe to the next
+/// and previous item in the current filter, pinch zoom on photos,
+/// and Favorite / Delete / Save to Photos actions. Photos use
+/// InteractiveViewer, videos use a small self-contained player, so
+/// a video page does not keep a controller alive for every page.
+class GalleryViewerPage extends StatefulWidget {
+  const GalleryViewerPage({super.key, required this.files, required this.initialIndex});
+  final List<File> files;
+  final int initialIndex;
+  @override
+  State<GalleryViewerPage> createState() => _GalleryViewerPageState();
+}
+
+class _GalleryViewerPageState extends State<GalleryViewerPage> {
+  late final PageController _pageController;
+  late List<File> _files;
+  late int _index;
+  Set<String> _favorites = {};
+  bool _changed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    _files = List<File>.from(widget.files);
+    _index = widget.initialIndex.clamp(0, _files.length - 1);
+    _pageController = PageController(initialPage: _index);
+    _loadFavoriteNames().then((names) {
+      if (mounted) setState(() => _favorites = names);
+    });
+  }
+
+  @override
+  void dispose() {
+    _pageController.dispose();
+    super.dispose();
+  }
+
+  Future<void> _toggleFavorite() async {
+    final name = _baseName(_files[_index]);
+    setState(() {
+      if (_favorites.contains(name)) {
+        _favorites.remove(name);
+      } else {
+        _favorites.add(name);
+      }
+      _changed = true;
+    });
+    await _saveFavoriteNames(_favorites);
+  }
+
+  Future<void> _deleteCurrent() async {
+    final file = _files[_index];
+    await file.delete();
+    final names = _favorites..remove(_baseName(file));
+    await _saveFavoriteNames(names);
+    if (mounted) Navigator.of(context).pop(true);
+  }
+
+  Future<void> _saveCurrent() async {
+    final file = _files[_index];
+    final isVideo = file.path.toLowerCase().endsWith('.mp4');
+    final ok = isVideo ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), _baseName(file).replaceAll('.jpg', ''));
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok ? 'Saved to Photos' : 'Could not save to Photos')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_files.isEmpty) {
+      return const Scaffold(backgroundColor: Colors.black, body: Center(child: Text('No photos left.')));
+    }
+    final file = _files[_index];
+    final favorite = _favorites.contains(_baseName(file));
+    return Scaffold(
+      backgroundColor: Colors.black,
+      appBar: AppBar(
+        title: Text('${_index + 1} of ${_files.length}'),
+        backgroundColor: Colors.black,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back),
+          onPressed: () => Navigator.of(context).pop(_changed),
+        ),
+        actions: [
+          IconButton(tooltip: 'Favorite', icon: Icon(favorite ? Icons.star : Icons.star_border, color: favorite ? Colors.amber : null), onPressed: _toggleFavorite),
+          IconButton(tooltip: 'Save to Photos', icon: const Icon(Icons.save_alt), onPressed: _saveCurrent),
+          IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete, color: Colors.redAccent), onPressed: _deleteCurrent),
+        ],
+      ),
+      body: PageView.builder(
+        controller: _pageController,
+        itemCount: _files.length,
+        onPageChanged: (i) => setState(() => _index = i),
+        itemBuilder: (context, i) {
+          final item = _files[i];
+          final video = item.path.toLowerCase().endsWith('.mp4');
+          if (video) return _ViewerVideo(file: item);
+          return InteractiveViewer(
+            minScale: 1.0,
+            maxScale: 4.0,
+            child: Center(child: Image.file(item, fit: BoxFit.contain)),
+          );
+        },
+      ),
+    );
+  }
+}
+
+class _ViewerVideo extends StatefulWidget {
+  const _ViewerVideo({required this.file});
+  final File file;
+  @override
+  State<_ViewerVideo> createState() => _ViewerVideoState();
+}
+
+class _ViewerVideoState extends State<_ViewerVideo> {
+  late final VideoPlayerController _controller;
+  bool _ready = false;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _controller = VideoPlayerController.file(widget.file);
+    _controller.initialize().then((_) {
+      if (mounted) {
+        setState(() => _ready = true);
+        _controller.play();
+      }
+    }).catchError((e) {
+      if (mounted) setState(() => _error = 'Video failed to play: $e');
+    });
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_error != null) {
+      return Padding(padding: const EdgeInsets.all(24), child: Center(child: Text(_error!, textAlign: TextAlign.center)));
+    }
+    if (!_ready) return const Center(child: CircularProgressIndicator());
+    return GestureDetector(
+      onTap: () {
+        if (_controller.value.isPlaying) {
+          _controller.pause();
+        } else {
+          _controller.play();
+        }
+        setState(() {});
+      },
+      child: Center(
+        child: Stack(
+          alignment: Alignment.center,
+          children: [
+            AspectRatio(aspectRatio: _controller.value.aspectRatio, child: VideoPlayer(_controller)),
+            if (!_controller.value.isPlaying) const Icon(Icons.play_circle_fill, size: 64, color: Colors.white70),
+          ],
+        ),
       ),
     );
   }
