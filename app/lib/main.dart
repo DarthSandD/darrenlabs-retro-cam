@@ -5,6 +5,7 @@ import 'dart:ui' as ui;
 import 'package:camera/camera.dart';
 import 'package:image/image.dart' as img;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/rendering.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:image_picker/image_picker.dart';
@@ -130,6 +131,50 @@ Uint8List _thumbIsolateJob(Map<String, Object> job) {
   return processPhotoBytes(bytes, RetroFilter.values[index]);
 }
 
+// Downscale for Darkroom preview, on an isolate, so opening Darkroom
+// never blocks the UI thread on a full phone photo decode and resize.
+Uint8List _downscaleTo720(Uint8List bytes) {
+  try {
+    final decoded = img.decodeImage(bytes);
+    if (decoded == null || decoded.width <= 720) return bytes;
+    final resized = img.copyResize(decoded, width: 720);
+    return Uint8List.fromList(img.encodeJpg(resized, quality: 70));
+  } catch (_) {
+    return bytes;
+  }
+}
+
+Uint8List downscaleIsolateJob(Uint8List bytes) => _downscaleTo720(bytes);
+
+// Darkroom preview and save processing, on an isolate, with exactly the
+// same parameters as the old main-thread call. All values in the map
+// are sendable (bytes, int, bool, double, String), so compute can carry
+// them. This is what keeps slider drags and page transitions fluid:
+// per-pixel processing used to run on the UI thread and freeze the app
+// for every preview update.
+Uint8List darkroomIsolateJob(Map<String, dynamic> job) {
+  return processPhotoBytes(
+    job['source'] as Uint8List,
+    RetroFilter.values[job['filter'] as int],
+    dateStamp: job['dateStamp'] as bool,
+    dateText: job['dateText'] as String?,
+    doubleExposureBytes: job['doubleSource'] as Uint8List?,
+    tempAdjust: job['tempAdjust'] as double,
+    tintAdjust: job['tintAdjust'] as double,
+    exposureAdjust: job['exposureAdjust'] as double,
+    saturationAdjust: job['saturationAdjust'] as double,
+    lutIntensity: job['lutIntensity'] as double,
+    fisheye: job['fisheye'] as bool,
+    lightLeak: job['lightLeak'] as bool,
+    dust: job['dust'] as bool,
+    prism: job['prism'] as bool,
+    colorFlash: job['colorFlash'] as bool,
+    nd: job['nd'] as bool,
+    beauty: job['beauty'] as bool,
+    starburst: job['starburst'] as bool,
+  );
+}
+
 Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, VoidCallback? onLongPress}) {
   return SizedBox(
     width: 76,
@@ -189,13 +234,21 @@ class _PickerPageState extends State<PickerPage> {
   // Thumbs load one filter at a time, on an isolate, after the first frame,
   // so opening the picker and scrolling never block the UI thread.
   // Glass cards show their dark base until a thumb is ready.
+  // Rebuilds are batched: the old code called setState for every one
+  // of the 39 thumbs, rebuilding every glass card and its BackdropFilter
+  // 39 times while the user was trying to scroll. Now a rebuild happens
+  // every 8 thumbs, and on the last one, so thumbs still appear
+  // progressively without the rebuild storm.
   Future<void> _loadThumbs() async {
     final sample = _samplePhotoBytes();
+    var done = 0;
     for (final f in RetroFilter.values) {
       try {
         final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
         if (!mounted) return;
-        setState(() => _thumbs[f] = thumb);
+        _thumbs[f] = thumb;
+        done++;
+        if (done % 8 == 0 || done == RetroFilter.values.length) setState(() {});
       } catch (_) {}
     }
   }
@@ -243,6 +296,10 @@ class _PickerPageState extends State<PickerPage> {
           Positioned(bottom: -60, left: 80, child: Container(width: 260, height: 260, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0x3300BCD4), Color(0x0000BCD4)])))),
           ListView(
                   physics: const BouncingScrollPhysics(),
+                  // Pre-build cards beyond the viewport, so fast scrolling
+                  // between categories does not rebuild glass cards and
+                  // their blurs on every frame. No visual change.
+                  scrollCacheExtent: ScrollCacheExtent.pixels(800),
         children: [
           const Padding(
             padding: EdgeInsets.all(16),
@@ -357,13 +414,19 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     _loadThumbs();
   }
 
+  // Batched rebuilds, same reason as the picker: 39 per-thumb setStates
+  // rebuilt the whole viewfinder, including the live camera preview,
+  // while the user was switching sections. Now every 8 thumbs, and last.
   Future<void> _loadThumbs() async {
     final sample = _samplePhotoBytes();
+    var done = 0;
     for (final f in RetroFilter.values) {
       try {
         final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
         if (!mounted) return;
-        setState(() => _thumbs[f] = thumb);
+        _thumbs[f] = thumb;
+        done++;
+        if (done % 8 == 0 || done == RetroFilter.values.length) setState(() {});
       } catch (_) {}
     }
   }
@@ -912,13 +975,18 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   ),
                 ),
                 ),
+                // 300ms, not 400ms, so rapid section taps settle faster
+                // and do not stack long panel animations. Slide uses the
+                // switch curve directly: the old code applied sheetCurve
+                // twice (switchInCurve, then again in CurvedAnimation),
+                // which double-springs the slide and reads as jitter.
                 AnimatedSwitcher(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 400),
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
                   switchInCurve: sheetCurve,
                   switchOutCurve: sheetCurve,
                   transitionBuilder: (child, animation) => FadeTransition(
                     opacity: animation,
-                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(CurvedAnimation(parent: animation, curve: sheetCurve)), child: child),
+                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(animation), child: child),
                   ),
                   child: bottomMode == 'styles'
                       ? Column(
@@ -1078,7 +1146,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             ),
                 ),
                 AnimatedSize(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 400),
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
                   curve: sheetCurve,
                   child: _showStrip
                       ? Column(
@@ -1104,6 +1172,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                               child: ListView(
                                 controller: _stripController,
                                 physics: const BouncingScrollPhysics(),
+                                scrollCacheExtent: ScrollCacheExtent.pixels(600),
                                 scrollDirection: Axis.horizontal,
                                 padding: const EdgeInsets.symmetric(horizontal: 12),
                                 children: RetroFilter.values.where((f) => _videoMode ? f.category == 'Video looks' : f.category != 'Video looks').map((f) {
@@ -1385,25 +1454,44 @@ class _DarkroomPageState extends State<DarkroomPage> {
   }
 
   void _scheduleReprocess() {
+    // Debounce to the latest change only: wait 100ms, and only if no
+    // newer change arrived in that window, run one reprocess. The old
+    // code called _scheduleReprocess() again here instead of
+    // _reprocess(), so it looped forever every 100ms and the preview
+    // never updated after any slider, chip, or switch change. That is
+    // why Darkroom editing looked broken even though Save, which
+    // processes directly, applied the settings.
     final token = ++_reprocessToken;
     Future<void>.delayed(const Duration(milliseconds: 100), () {
-      if (mounted && token == _reprocessToken) _scheduleReprocess();
+      if (mounted && token == _reprocessToken) _reprocess();
     });
   }
 
-  Uint8List _downscaleForPreview(Uint8List bytes) {
-    try {
-      final decoded = img.decodeImage(bytes);
-      if (decoded == null || decoded.width <= 720) return bytes;
-      final resized = img.copyResize(decoded, width: 720);
-      return Uint8List.fromList(img.encodeJpg(resized, quality: 70));
-    } catch (_) {
-      return bytes;
-    }
+  Map<String, dynamic> _darkroomJob(Uint8List source, Uint8List? doubleSource) {
+    return {
+      'source': source,
+      'filter': _filter.index,
+      'dateStamp': _dateStamp,
+      'dateText': todayStamp(DateTime.now()),
+      'doubleSource': doubleSource,
+      'tempAdjust': widget.tempAdjust,
+      'tintAdjust': _tintAdjust,
+      'exposureAdjust': widget.exposureAdjust,
+      'saturationAdjust': widget.saturationAdjust,
+      'lutIntensity': _lutIntensity,
+      'fisheye': _fisheye,
+      'lightLeak': _lightLeak,
+      'dust': _dust,
+      'prism': _prism,
+      'colorFlash': _colorFlash,
+      'nd': _nd,
+      'beauty': _beauty,
+      'starburst': _starburst,
+    };
   }
 
   Future<void> _preparePreview() async {
-    final preview = await Future<Uint8List>(() => _downscaleForPreview(widget.originalBytes));
+    final preview = await compute(downscaleIsolateJob, widget.originalBytes);
     if (!mounted) return;
     setState(() => _previewBytes = preview);
     await _reprocess();
@@ -1424,26 +1512,11 @@ class _DarkroomPageState extends State<DarkroomPage> {
         _dirty = false;
         final source = _previewBytes ?? widget.originalBytes;
         final doubleSource = _previewDoubleBytes ?? _doubleBytes;
-        final out = await Future<Uint8List>(() => processPhotoBytes(
-              source,
-              _filter,
-              dateStamp: _dateStamp,
-              dateText: todayStamp(DateTime.now()),
-              doubleExposureBytes: doubleSource,
-              tempAdjust: widget.tempAdjust,
-              tintAdjust: _tintAdjust,
-              exposureAdjust: widget.exposureAdjust,
-              saturationAdjust: widget.saturationAdjust,
-              lutIntensity: _lutIntensity,
-              fisheye: _fisheye,
-              lightLeak: _lightLeak,
-              dust: _dust,
-              prism: _prism,
-              colorFlash: _colorFlash,
-              nd: _nd,
-              beauty: _beauty,
-              starburst: _starburst,
-            ));
+        // Isolate, not the UI thread: a 720px per-pixel process used to
+        // freeze sliders, toggles, and page transitions while it ran.
+        // _dirty coalescing still holds: a change during processing
+        // runs once more afterwards, with the latest values only.
+        final out = await compute(darkroomIsolateJob, _darkroomJob(source, doubleSource));
         if (mounted) setState(() => _shown = out);
       } while (_dirty && mounted);
     } finally {
@@ -1456,7 +1529,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null) return;
     final bytes = await picked.readAsBytes();
-    final preview = await Future<Uint8List>(() => _downscaleForPreview(bytes));
+    final preview = await compute(downscaleIsolateJob, bytes);
     if (!mounted) return;
     setState(() {
       _doubleBytes = bytes;
@@ -1470,26 +1543,9 @@ class _DarkroomPageState extends State<DarkroomPage> {
     // never the downscaled preview shown on screen.
     if (mounted) setState(() => _busy = true);
     try {
-      final bytes = await Future<Uint8List>(() => processPhotoBytes(
-            widget.originalBytes,
-            _filter,
-            dateStamp: _dateStamp,
-            dateText: todayStamp(DateTime.now()),
-            doubleExposureBytes: _doubleBytes,
-            tempAdjust: widget.tempAdjust,
-            tintAdjust: _tintAdjust,
-            exposureAdjust: widget.exposureAdjust,
-            saturationAdjust: widget.saturationAdjust,
-            lutIntensity: _lutIntensity,
-            fisheye: _fisheye,
-            lightLeak: _lightLeak,
-            dust: _dust,
-            prism: _prism,
-            colorFlash: _colorFlash,
-            nd: _nd,
-            beauty: _beauty,
-            starburst: _starburst,
-          ));
+      // Same full-resolution settings as the preview, on an isolate,
+      // so Save does not freeze the UI while a full phone photo processes.
+      final bytes = await compute(darkroomIsolateJob, _darkroomJob(widget.originalBytes, _doubleBytes));
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
       await File('${dir.path}/$name').writeAsBytes(bytes);
