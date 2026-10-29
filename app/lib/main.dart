@@ -230,7 +230,15 @@ class LiquidGlassContainer extends StatefulWidget {
   // scroll performance for a bend nobody can see at 64px, and the section
   // panel behind them still warps.
   final bool warp;
-  const LiquidGlassContainer({super.key, required this.child, this.borderRadius = 20.0, this.blur = 25.0, this.opacity = 0.25, this.warp = true});
+  // filter: false skips the BackdropFilter entirely and draws the same
+  // dark tint, rim, and gloss as a plain panel. Picker cards use it,
+  // because 39 BackdropFilters sampling the backdrop on every scroll
+  // frame is what made the filter gallery lag on a 120 Hz screen: the
+  // backdrop capture alone costs more than the 8.3 ms frame budget.
+  // The section panel behind the cards still uses a real filter, so
+  // the page keeps its glass look, just without a filter per card.
+  final bool filter;
+  const LiquidGlassContainer({super.key, required this.child, this.borderRadius = 20.0, this.blur = 25.0, this.opacity = 0.25, this.warp = true, this.filter = true});
   @override
   State<LiquidGlassContainer> createState() => _LiquidGlassContainerState();
 }
@@ -276,8 +284,74 @@ class _LiquidGlassContainerState extends State<LiquidGlassContainer> {
     }
   }
 
+  // The panel itself: dark tint, rim, gloss, bottom shade, child.
+  // Used with a BackdropFilter when filter is true, and on its own
+  // when filter is false, so both paths look the same apart from
+  // the backdrop sampling.
+  Widget _glassPanel() {
+    return Container(
+      decoration: BoxDecoration(
+        borderRadius: BorderRadius.circular(widget.borderRadius),
+        // Dock-style liquid glass, from Darren's reference: dark,
+        // clear, smoky, not light frosted. A dark tint, so the
+        // background shows through but darker, a bright thin rim,
+        // a strong top gloss, and a darker bottom edge for lens
+        // depth. The warp itself comes from the fragment shader
+        // in the BackdropFilter, not from this tint.
+        gradient: LinearGradient(
+          begin: Alignment.topCenter,
+          end: Alignment.bottomCenter,
+          colors: [
+            Colors.black.withValues(alpha: widget.opacity - 0.05),
+            Colors.black.withValues(alpha: widget.opacity + 0.10),
+          ],
+        ),
+        border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1.0),
+      ),
+      child: Stack(
+        children: [
+          // Top gloss: a specular highlight along the top edge,
+          // the bright rim that makes the panel read as glass.
+          Positioned.fill(
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(widget.borderRadius),
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.center,
+                  colors: [Colors.white.withValues(alpha: 0.35), Colors.white.withValues(alpha: 0.0)],
+                ),
+              ),
+            ),
+          ),
+          // Bottom shade: the darker lower edge of the lens, so
+          // the panel has depth instead of a flat tint.
+          Positioned.fill(
+            child: Container(
+              decoration: BoxDecoration(
+                borderRadius: BorderRadius.circular(widget.borderRadius),
+                gradient: LinearGradient(
+                  begin: Alignment.bottomCenter,
+                  end: Alignment.center,
+                  colors: [Colors.black.withValues(alpha: 0.20), Colors.black.withValues(alpha: 0.0)],
+                ),
+              ),
+            ),
+          ),
+          widget.child,
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
+    if (!widget.filter) {
+      return ClipRRect(
+        borderRadius: BorderRadius.circular(widget.borderRadius),
+        child: _glassPanel(),
+      );
+    }
     return ClipRRect(
       borderRadius: BorderRadius.circular(widget.borderRadius),
       child: LayoutBuilder(
@@ -285,59 +359,7 @@ class _LiquidGlassContainerState extends State<LiquidGlassContainer> {
           final size = Size(constraints.maxWidth, constraints.maxHeight);
           return BackdropFilter(
             filter: _filter(size),
-            child: Container(
-          decoration: BoxDecoration(
-            borderRadius: BorderRadius.circular(widget.borderRadius),
-            // Dock-style liquid glass, from Darren's reference: dark,
-            // clear, smoky, not light frosted. A dark tint, so the
-            // background shows through but darker, a bright thin rim,
-            // a strong top gloss, and a darker bottom edge for lens
-            // depth. The warp itself now comes from the fragment
-            // shader in the BackdropFilter above, not from this tint.
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: widget.opacity - 0.05),
-                Colors.black.withValues(alpha: widget.opacity + 0.10),
-              ],
-            ),
-            border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 1.0),
-          ),
-          child: Stack(
-            children: [
-              // Top gloss: a specular highlight along the top edge,
-              // the bright rim that makes the panel read as glass.
-              Positioned.fill(
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(widget.borderRadius),
-                    gradient: LinearGradient(
-                      begin: Alignment.topCenter,
-                      end: Alignment.center,
-                      colors: [Colors.white.withValues(alpha: 0.35), Colors.white.withValues(alpha: 0.0)],
-                    ),
-                  ),
-                ),
-              ),
-              // Bottom shade: the darker lower edge of the lens, so
-              // the panel has depth instead of a flat tint.
-              Positioned.fill(
-                child: Container(
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(widget.borderRadius),
-                    gradient: LinearGradient(
-                      begin: Alignment.bottomCenter,
-                      end: Alignment.center,
-                      colors: [Colors.black.withValues(alpha: 0.20), Colors.black.withValues(alpha: 0.0)],
-                    ),
-                  ),
-                ),
-              ),
-              widget.child,
-            ],
-          ),
-            ),
+            child: _glassPanel(),
           );
         },
       ),
@@ -351,7 +373,15 @@ class _LiquidGlassContainerState extends State<LiquidGlassContainer> {
 Uint8List _thumbIsolateJob(Map<String, Object> job) {
   final bytes = job['bytes'] as Uint8List;
   final index = job['index'] as int;
-  return processPhotoBytes(bytes, RetroFilter.values[index]);
+  // Cards show thumbs at 64px, so filtering a 256px sample wastes
+  // about 4x the pixel work per thumb, 39 times, while the user
+  // scrolls. Downscale to 128px first: still twice the display
+  // size, a quarter of the filter cost.
+  final decoded = img.decodeImage(bytes);
+  final small = decoded == null
+      ? bytes
+      : Uint8List.fromList(img.encodeJpg(img.copyResize(decoded, width: 128), quality: 80));
+  return processPhotoBytes(small, RetroFilter.values[index]);
 }
 
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
@@ -423,7 +453,7 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 // coloured icon centred in it, concentric, for every filter.
                 Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF2A2A2A), Color(0xFF000000)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
                 if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
-                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, child: Center(child: _filterIcon(filter, 36)))),
+                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, filter: false, child: Center(child: _filterIcon(filter, 36)))),
               ],
             )),
           ),
@@ -519,10 +549,11 @@ class _PickerPageState extends State<PickerPage> {
           Positioned(bottom: -60, left: 80, child: Container(width: 260, height: 260, decoration: const BoxDecoration(shape: BoxShape.circle, gradient: RadialGradient(colors: [Color(0x3300BCD4), Color(0x0000BCD4)])))),
           ListView(
                   physics: const BouncingScrollPhysics(),
-                  // Pre-build cards beyond the viewport, so fast scrolling
-                  // between categories does not rebuild glass cards and
-                  // their blurs on every frame. No visual change.
-                  scrollCacheExtent: ScrollCacheExtent.pixels(800),
+                  // Keep only a small off-screen cache: 800px of glass
+                  // panels pre-built ahead of scroll cost frames at
+                  // 120 Hz, while 300px still keeps the next section
+                  // ready. No visual change.
+                  scrollCacheExtent: ScrollCacheExtent.pixels(300),
         children: [
           const Padding(
             padding: EdgeInsets.all(16),
@@ -2225,7 +2256,14 @@ class _AlbumPageState extends State<AlbumPage> {
                         ? const Center(child: Text('No saved photos yet.\nTake one from a camera.', textAlign: TextAlign.center))
                         : GridView.builder(
                             physics: const BouncingScrollPhysics(),
-                            padding: EdgeInsets.zero,
+                            // First row starts below the header, not
+                            // under it: on the phone, a single video
+                            // tile sat under the back button and title,
+                            // so only its play icon showed, looking
+                            // like a stray button instead of a grid
+                            // item. Bottom padding keeps the last row
+                            // above the bottom bar, like Collections.
+                            padding: const EdgeInsets.fromLTRB(0, 160, 0, 120),
                             gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(crossAxisCount: _columns, crossAxisSpacing: 2, mainAxisSpacing: 2),
                             itemCount: files.length,
                             itemBuilder: (context, i) {
@@ -2257,11 +2295,19 @@ class _AlbumPageState extends State<AlbumPage> {
                                   children: [
                                     if (isVideo)
                                       Container(
-                                        color: Colors.black54,
+                                        // A video tile must read as a
+                                        // tile, not as a black hole:
+                                        // dark grey, not black on
+                                        // black, with a play icon.
+                                        color: const Color(0xFF2C2C2E),
                                         child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
                                       )
                                     else
                                       Image.file(file, fit: BoxFit.cover),
+                                    // Thin cell border, so even a black
+                                    // photo or video still shows its
+                                    // own grid cell boundary.
+                                    Container(decoration: BoxDecoration(border: Border.all(color: Colors.white.withValues(alpha: 0.12), width: 0.5))),
                                     if (favorite) const Positioned(top: 4, right: 4, child: Icon(Icons.star, size: 18, color: Colors.amber)),
                                     if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Color(0xFFF2F2F7))),
                                   ],
