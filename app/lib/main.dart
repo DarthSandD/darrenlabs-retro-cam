@@ -384,6 +384,21 @@ Uint8List _thumbIsolateJob(Map<String, Object> job) {
   return processPhotoBytes(small, RetroFilter.values[index]);
 }
 
+// Capture processing on an isolate, with the viewfinder filter and
+// settings only: no date stamp, no effects. Must be top-level, not a
+// closure, because compute only accepts top-level or static functions.
+Uint8List _captureIsolateJob(Map<String, Object> job) {
+  return processPhotoBytes(
+    job['bytes'] as Uint8List,
+    RetroFilter.values[job['filter'] as int],
+    tempAdjust: job['temp'] as double,
+    tintAdjust: job['tint'] as double,
+    exposureAdjust: job['exposure'] as double,
+    saturationAdjust: job['saturation'] as double,
+    lutIntensity: job['lut'] as double,
+  );
+}
+
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
 // never blocks the UI thread on a full phone photo decode and resize.
 Uint8List _downscaleTo720(Uint8List bytes) {
@@ -637,6 +652,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _nightMode = false;
   double _zoomLevel = 1.0;
   double _zoomBase = 1.0;
+  // Zoom range of the active lens, read from the controller after
+  // initialize. Defaults to the old 1x to 4x pinch range until the
+  // controller reports its own range, so a lens that supports 0.5x
+  // or 10x offers those presets instead of clamping them away.
+  double _minZoom = 1.0;
+  double _maxZoom = 4.0;
   bool _showExposure = false;
   int _aspectIndex = 0;
   final List<(double, String)> _aspects = [(0.75, '3:4'), (1.333, '4:3'), (1.0, '1:1'), (0.5625, '9:16')];
@@ -748,12 +769,22 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       if (mounted) setState(() => _error = 'Camera failed to start: $e');
       return;
     }
+    var minZoom = 1.0;
+    var maxZoom = 4.0;
+    try {
+      minZoom = await controller.getMinZoomLevel();
+      maxZoom = await controller.getMaxZoomLevel();
+    } catch (_) {
+      // Some drivers do not report a range; keep the 1x to 4x default.
+    }
     if (!mounted) return;
     setState(() {
       _controller = controller;
       _cameraIndex = index;
       _zoomLevel = 1.0;
       _zoomBase = 1.0;
+      _minZoom = minZoom;
+      _maxZoom = maxZoom > minZoom ? maxZoom : 4.0;
     });
   }
 
@@ -858,6 +889,94 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
+  // Label for a camera in the lens picker. The plugin only gives a
+  // name, a direction, and an orientation, not a focal length, so
+  // lenses are labelled by direction and order: Back 1, Back 2,
+  // Front. On a phone like the S23 that exposes several back
+  // lenses, each one appears as its own row, and tapping it
+  // switches the controller to that physical lens.
+  String _lensLabel(int index) {
+    final dir = _cameras[index].lensDirection;
+    var n = 0;
+    for (var i = 0; i <= index; i++) {
+      if (_cameras[i].lensDirection == dir) n++;
+    }
+    final total = _cameras.where((c) => c.lensDirection == dir).length;
+    final base = dir == CameraLensDirection.back ? 'Back' : dir == CameraLensDirection.front ? 'Front' : 'Lens';
+    return total > 1 ? '$base $n' : base;
+  }
+
+  Future<void> _showLensPicker() async {
+    if (_cameras.isEmpty) return;
+    // Zoom presets, kept to what the active lens actually supports:
+    // 0.5x only appears when the lens reports a minimum at or below
+    // it, and 10x only when the maximum reaches it.
+    const presets = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
+    final available = presets.where((p) => p >= _minZoom - 0.01 && p <= _maxZoom + 0.01).toList();
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C1C1E),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                const Text('Lenses', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (var i = 0; i < _cameras.length; i++)
+                      ChoiceChip(
+                        label: Text(_lensLabel(i)),
+                        selected: i == _cameraIndex,
+                        selectedColor: Colors.amber.shade300,
+                        labelStyle: TextStyle(color: i == _cameraIndex ? Colors.black : const Color(0xFFF2F2F7)),
+                        onSelected: (_) {
+                          Navigator.of(sheetContext).pop();
+                          if (i != _cameraIndex) _startCamera(i);
+                        },
+                      ),
+                  ],
+                ),
+                const SizedBox(height: 16),
+                const Text('Zoom', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
+                const SizedBox(height: 12),
+                Wrap(
+                  spacing: 8,
+                  runSpacing: 8,
+                  children: [
+                    for (final p in available)
+                      ChoiceChip(
+                        label: Text('${p}x'),
+                        selected: (_zoomLevel - p).abs() < 0.05,
+                        selectedColor: Colors.amber.shade300,
+                        labelStyle: TextStyle(color: (_zoomLevel - p).abs() < 0.05 ? Colors.black : const Color(0xFFF2F2F7)),
+                        onSelected: (_) async {
+                          Navigator.of(sheetContext).pop();
+                          final controller = _controller;
+                          if (controller == null) return;
+                          try {
+                            await controller.setZoomLevel(p);
+                          } catch (_) {}
+                          if (mounted) setState(() => _zoomLevel = p);
+                        },
+                      ),
+                  ],
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   Future<void> _capture() async {
     if (_videoMode) {
       if (_recording) {
@@ -885,7 +1004,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
       final captureAspects = [..._aspects, (screenAspectCap, 'FULL')];
       final cropped = cropToAspectBytes(bytes, captureAspects[_aspectIndex].$1);
-      await _openDarkroom(cropped);
+      // Capture saves straight away now: no Darkroom in between.
+      // The photo is processed with the current viewfinder filter
+      // and settings, saved to the Album and to phone Photos, and
+      // the viewfinder stays open. Editing moved to the Album
+      // viewer, where the Edit button opens Darkroom for a saved
+      // photo instead.
+      await _saveCapturedPhoto(cropped);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Capture failed: $e')));
@@ -895,27 +1020,34 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
-  Future<void> _openDarkroom(Uint8List original) async {
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => DarkroomPage(
-          originalBytes: original,
-          filter: _filter,
-          tempAdjust: _temp,
-          tintAdjust: _tint,
-          exposureAdjust: _exposure,
-          saturationAdjust: _saturationAdjust,
-          lutIntensity: _lutIntensity,
-        ),
-      ),
-    );
+  Future<void> _saveCapturedPhoto(Uint8List bytes) async {
+    try {
+      final processed = await compute(
+        _captureIsolateJob,
+        {'bytes': bytes, 'filter': _filter.index, 'temp': _temp, 'tint': _tint, 'exposure': _exposure, 'saturation': _saturationAdjust, 'lut': _lutIntensity},
+      );
+      final dir = await _galleryDir();
+      final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await File('${dir.path}/$name').writeAsBytes(processed);
+      final savedToPhotos = await _savePhotoToPhoneGallery(processed, name.replaceAll('.jpg', ''));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e')));
+      }
+    }
   }
 
   Future<void> _importPhoto() async {
     final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
     if (picked == null || !mounted) return;
     final bytes = await picked.readAsBytes();
-    await _openDarkroom(bytes);
+    // Import follows the same rule as capture: save straight away
+    // with the current filter and settings, and edit it later in
+    // the Album viewer if needed.
+    await _saveCapturedPhoto(bytes);
   }
 
   Future<void> _openCameraManager() async {
@@ -1034,7 +1166,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                         onScaleUpdate: (d) async {
                           final controller = _controller;
                           if (controller == null || !controller.value.isInitialized) return;
-                          final next = (_zoomBase * d.scale).clamp(1.0, 4.0);
+                          final next = (_zoomBase * d.scale).clamp(_minZoom, _maxZoom);
                           try {
                             await controller.setZoomLevel(next);
                           } catch (_) {}
@@ -1205,7 +1337,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   ),
                                 ),
                               ),
-                            if (_zoomLevel > 1.01)
+                            if (_zoomLevel > 1.01 || _zoomLevel < 0.99)
                               Positioned(
                                 bottom: 10,
                                 left: 0,
@@ -1228,7 +1360,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                               top: 10,
                               left: 10,
                               child: GestureDetector(
-                                onTap: () { if (_recording) return; if (_cameras.length > 1) _startCamera((_cameraIndex + 1) % _cameras.length); },
+                                onTap: () { if (_recording) return; _showLensPicker(); },
                                 child: Container(width: 36, height: 36, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
                               ),
                             ),
@@ -1670,7 +1802,7 @@ class _GridOverlay extends StatelessWidget {
 }
 
 class DarkroomPage extends StatefulWidget {
-  const DarkroomPage({super.key, required this.originalBytes, required this.filter, this.tempAdjust = 0, this.tintAdjust = 0, this.exposureAdjust = 0, this.saturationAdjust = 0, this.lutIntensity = 1.0});
+  const DarkroomPage({super.key, required this.originalBytes, required this.filter, this.tempAdjust = 0, this.tintAdjust = 0, this.exposureAdjust = 0, this.saturationAdjust = 0, this.lutIntensity = 1.0, this.existingPath, this.startOriginal = false});
   final Uint8List originalBytes;
   final RetroFilter filter;
   final double tempAdjust;
@@ -1678,6 +1810,16 @@ class DarkroomPage extends StatefulWidget {
   final double exposureAdjust;
   final double lutIntensity;
   final double saturationAdjust;
+  // Edit mode, from the Album viewer: Save overwrites this file
+  // instead of creating a new one, and startOriginal shows the
+  // saved photo unchanged until the user changes something. Once
+  // they do, the preview applies the chosen filter and settings,
+  // so what they see is what Save writes: editing a saved photo
+  // re-applies a filter to the already-filtered JPEG, which is
+  // why the preview, not the old capture, is the source of truth
+  // here.
+  final String? existingPath;
+  final bool startOriginal;
   @override
   State<DarkroomPage> createState() => _DarkroomPageState();
 }
@@ -1715,7 +1857,11 @@ class _DarkroomPageState extends State<DarkroomPage> {
     // Show the captured photo immediately, so Darkroom does not open on a
     // blank screen while the downscaled preview is being built.
     _shown = widget.originalBytes;
-    _preparePreview();
+    if (widget.startOriginal) {
+      _preparePreviewOnly();
+    } else {
+      _preparePreview();
+    }
   }
 
   void _scheduleReprocess() {
@@ -1760,6 +1906,15 @@ class _DarkroomPageState extends State<DarkroomPage> {
     if (!mounted) return;
     setState(() => _previewBytes = preview);
     await _reprocess();
+  }
+
+  // Edit mode only: downscale for later processing, but do not
+  // reprocess yet, so the preview stays the saved photo until the
+  // user actually changes a filter, slider, or switch.
+  Future<void> _preparePreviewOnly() async {
+    final preview = await compute(downscaleIsolateJob, widget.originalBytes);
+    if (!mounted) return;
+    setState(() => _previewBytes = preview);
   }
 
   Future<void> _reprocess() async {
@@ -1811,6 +1966,20 @@ class _DarkroomPageState extends State<DarkroomPage> {
       // Same full-resolution settings as the preview, on an isolate,
       // so Save does not freeze the UI while a full phone photo processes.
       final bytes = await compute(darkroomIsolateJob, _darkroomJob(widget.originalBytes, _doubleBytes));
+      final existing = widget.existingPath;
+      if (existing != null) {
+        // Edit mode: overwrite the saved photo in place, then pop
+        // back to the viewer, which reloads it. The phone Photos
+        // copy is not overwritten (the gallery API only adds new
+        // copies), so the viewer offers Save to Photos to export
+        // the edited version as a new copy.
+        await File(existing).writeAsBytes(bytes);
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved to Album')));
+          Navigator.of(context).pop(true);
+        }
+        return;
+      }
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
       await File('${dir.path}/$name').writeAsBytes(bytes);
@@ -1945,7 +2114,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
                   ),
                 Padding(
                   padding: const EdgeInsets.all(16),
-                  child: ElevatedButton.icon(onPressed: _save, icon: const Icon(Icons.save), label: const Text('Save to Album')),
+                  child: ElevatedButton.icon(onPressed: _save, icon: const Icon(Icons.save), label: Text(widget.existingPath != null ? 'Save changes' : 'Save to Album')),
                 ),
               ],
             ),
@@ -2659,6 +2828,9 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
   late int _index;
   Set<String> _favorites = {};
   bool _changed = false;
+  // Bumped after an Edit save, so the viewer reloads the overwritten
+  // file instead of showing the cached image.
+  int _editVersion = 0;
 
   @override
   void initState() {
@@ -2707,6 +2879,62 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
     }
   }
 
+  Future<void> _editCurrent() async {
+    final file = _files[_index];
+    if (file.path.toLowerCase().endsWith('.mp4')) return;
+    final bytes = await file.readAsBytes();
+    if (!mounted) return;
+    final saved = await Navigator.of(context).push<bool>(
+      MaterialPageRoute<bool>(
+        builder: (_) => DarkroomPage(
+          originalBytes: bytes,
+          filter: RetroFilter.slide35,
+          existingPath: file.path,
+          startOriginal: true,
+        ),
+      ),
+    );
+    if (saved == true && mounted) {
+      setState(() {
+        _editVersion++;
+        _changed = true;
+      });
+    }
+  }
+
+  Future<void> _showMore() async {
+    await showModalBottomSheet<void>(
+      context: context,
+      backgroundColor: const Color(0xFF1C1C1E),
+      shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      builder: (sheetContext) {
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                ListTile(
+                  leading: const Icon(Icons.save_alt, color: Color(0xFFF2F2F7)),
+                  title: const Text('Save to Photos', style: TextStyle(color: Color(0xFFF2F2F7))),
+                  onTap: () {
+                    Navigator.of(sheetContext).pop();
+                    _saveCurrent();
+                  },
+                ),
+                ListTile(
+                  title: Text(_baseName(_files[_index]), style: const TextStyle(color: Colors.white70)),
+                  subtitle: const Text('Camellia Album', style: TextStyle(color: Colors.white54)),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     if (_files.isEmpty) {
@@ -2714,6 +2942,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
     }
     final file = _files[_index];
     final favorite = _favorites.contains(_baseName(file));
+    final isVideo = file.path.toLowerCase().endsWith('.mp4');
     return Scaffold(
       backgroundColor: Colors.black,
       appBar: AppBar(
@@ -2723,26 +2952,58 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
           icon: const Icon(Icons.arrow_back),
           onPressed: () => Navigator.of(context).pop(_changed),
         ),
-        actions: [
-          IconButton(tooltip: 'Favorite', icon: Icon(favorite ? Icons.star : Icons.star_border, color: favorite ? Colors.amber : null), onPressed: _toggleFavorite),
-          IconButton(tooltip: 'Save to Photos', icon: const Icon(Icons.save_alt), onPressed: _saveCurrent),
-          IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete, color: Colors.redAccent), onPressed: _deleteCurrent),
-        ],
       ),
-      body: PageView.builder(
-        controller: _pageController,
-        itemCount: _files.length,
-        onPageChanged: (i) => setState(() => _index = i),
-        itemBuilder: (context, i) {
-          final item = _files[i];
-          final video = item.path.toLowerCase().endsWith('.mp4');
-          if (video) return _ViewerVideo(file: item);
-          return InteractiveViewer(
-            minScale: 1.0,
-            maxScale: 4.0,
-            child: Center(child: Image.file(item, fit: BoxFit.contain)),
-          );
-        },
+      body: Stack(
+        children: [
+          PageView.builder(
+            controller: _pageController,
+            itemCount: _files.length,
+            onPageChanged: (i) => setState(() => _index = i),
+            itemBuilder: (context, i) {
+              final item = _files[i];
+              final video = item.path.toLowerCase().endsWith('.mp4');
+              if (video) return _ViewerVideo(file: item);
+              return InteractiveViewer(
+                minScale: 1.0,
+                maxScale: 4.0,
+                child: Center(child: Image.file(item, key: ValueKey('${item.path}-$_editVersion'), fit: BoxFit.contain)),
+              );
+            },
+          ),
+          // Bottom action bar, like the reference gallery viewer:
+          // favorite, edit, delete, more, in one dark pill over the
+          // photo. Edit opens Darkroom for this saved photo; videos
+          // get Save to Photos in its place, since video has no
+          // Darkroom. Save to Photos also lives under More.
+          Positioned(
+            left: 24,
+            right: 24,
+            bottom: 24,
+            child: SafeArea(
+              top: false,
+              child: Container(
+                padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                decoration: BoxDecoration(
+                  color: const Color(0xFF1C1C1E).withValues(alpha: 0.9),
+                  borderRadius: BorderRadius.circular(32),
+                  border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
+                ),
+                child: Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                  children: [
+                    IconButton(tooltip: 'Favorite', icon: Icon(favorite ? Icons.favorite : Icons.favorite_border, color: favorite ? Colors.redAccent : const Color(0xFFF2F2F7)), onPressed: _toggleFavorite),
+                    if (isVideo)
+                      IconButton(tooltip: 'Save to Photos', icon: const Icon(Icons.save_alt, color: Color(0xFFF2F2F7)), onPressed: _saveCurrent)
+                    else
+                      IconButton(tooltip: 'Edit', icon: const Icon(Icons.edit, color: Color(0xFFF2F2F7)), onPressed: _editCurrent),
+                    IconButton(tooltip: 'Delete', icon: const Icon(Icons.delete, color: Color(0xFFF2F2F7)), onPressed: _deleteCurrent),
+                    IconButton(tooltip: 'More', icon: const Icon(Icons.more_vert, color: Color(0xFFF2F2F7)), onPressed: _showMore),
+                  ],
+                ),
+              ),
+            ),
+          ),
+        ],
       ),
     );
   }

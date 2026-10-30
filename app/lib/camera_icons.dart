@@ -178,7 +178,7 @@ Widget newCameraIcon(RetroFilter filter, double size) {
     case RetroFilter.pointShoot35:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.6, lensD: 0.48, flash: true, bodyColor: _cream, flare: const Color(0xFFFFD54A));
     case RetroFilter.premiumCompact:
-      return _cam(size: size, bodyW: 0.75, bodyH: 0.6, lensD: 0.48, lensAlign: Alignment.centerRight, viewfinder: true, bodyColor: _silver, flare: const Color(0xFFB0BEC5));
+      return _cam(size: size, bodyW: 0.75, bodyH: 0.6, lensD: 0.48, viewfinder: true, bodyColor: _silver, flare: const Color(0xFFB0BEC5));
     case RetroFilter.classicRangefinder:
       return _cam(size: size, bodyW: 0.9, bodyH: 0.6, lensD: 0.48, viewfinder: true, bodyColor: _silver, flare: const Color(0xFFB0BEC5));
     case RetroFilter.expRangefinder:
@@ -194,7 +194,7 @@ Widget newCameraIcon(RetroFilter filter, double size) {
     case RetroFilter.golfLens:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.7, bodyChild: _gridLenses(size, 0.28, flare: const Color(0xFFFFD54A)), bodyColor: _cream);
     case RetroFilter.streetCompact:
-      return _cam(size: size, bodyW: 0.8, bodyH: 0.6, lensD: 0.48, lensAlign: Alignment.centerLeft, viewfinder: true, bodyColor: _cream, flare: const Color(0xFFFFD54A));
+      return _cam(size: size, bodyW: 0.8, bodyH: 0.6, lensD: 0.48, viewfinder: true, bodyColor: _cream, flare: const Color(0xFFFFD54A));
     case RetroFilter.everydayCompact:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.6, lensD: 0.48, flash: true, bodyColor: _cream, flare: const Color(0xFFFFD54A));
     case RetroFilter.sharpCompact:
@@ -217,7 +217,7 @@ Widget newCameraIcon(RetroFilter filter, double size) {
         ),
       );
     case RetroFilter.instantMini:
-      return _cam(size: size, bodyW: 0.75, bodyH: 0.72, lensD: 0.52, lensAlign: Alignment.centerLeft, top: 'bar', viewfinder: true, bodyColor: const Color(0xFFF8BBD0), flare: const Color(0xFFF48FB1));
+      return _cam(size: size, bodyW: 0.75, bodyH: 0.72, lensD: 0.52, top: 'bar', viewfinder: true, bodyColor: const Color(0xFFF8BBD0), flare: const Color(0xFFF48FB1));
     case RetroFilter.instantSquare:
       return _cam(size: size, bodyW: 0.75, bodyH: 0.8, lensD: 0.52, top: 'bar', bodyColor: const Color(0xFFB2DFDB), flare: const Color(0xFF80CBC4));
     case RetroFilter.instantNeo:
@@ -227,27 +227,27 @@ Widget newCameraIcon(RetroFilter filter, double size) {
     case RetroFilter.vintageInstant:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.68, lensD: 0.52, top: 'finder', accent: Colors.brown, bodyColor: const Color(0xFFD7CCC8), flare: const Color(0xFFBCAAA4));
     case RetroFilter.ccd2000:
-      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, lensAlign: Alignment.centerLeft, accent: Colors.blue, bodyColor: _silver, flare: const Color(0xFF4FC3F7));
+      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, accent: Colors.blue, bodyColor: _silver, flare: const Color(0xFF4FC3F7));
     case RetroFilter.ccdTeal:
-      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, lensAlign: Alignment.centerLeft, lensRing: Colors.teal, bodyColor: _tealBody, flare: const Color(0xFF4DB6AC));
+      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, lensRing: Colors.teal, bodyColor: _tealBody, flare: const Color(0xFF4DB6AC));
     case RetroFilter.earlyCompact:
-      return _cam(size: size, bodyW: 0.7, bodyH: 0.55, lensD: 0.42, lensAlign: Alignment.centerLeft, accent: Colors.grey, bodyColor: _silver, flare: const Color(0xFFB0BEC5));
+      return _cam(size: size, bodyW: 0.7, bodyH: 0.55, lensD: 0.42, accent: Colors.grey, bodyColor: _silver, flare: const Color(0xFFB0BEC5));
     case RetroFilter.y2kSparkle:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.6, lensD: 0.48, accent: Colors.yellow, bodyColor: const Color(0xFF00BCD4), flare: const Color(0xFFFFEB3B));
     case RetroFilter.vhsLook:
-      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, lensAlign: Alignment.centerRight, top: 'bar', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
+      return _cam(size: size, bodyW: 0.8, bodyH: 0.55, lensD: 0.43, top: 'bar', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
     case RetroFilter.eightMm:
-      return _cam(size: size, bodyW: 0.8, bodyH: 0.5, lensD: 0.43, lensAlign: Alignment.centerRight, top: 'reel', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
+      return _cam(size: size, bodyW: 0.8, bodyH: 0.5, lensD: 0.43, top: 'reel', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
     case RetroFilter.dcrLook:
-      return _cam(size: size, bodyW: 0.75, bodyH: 0.6, lensD: 0.48, lensAlign: Alignment.centerRight, top: 'bar', viewfinder: true, bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
+      return _cam(size: size, bodyW: 0.75, bodyH: 0.6, lensD: 0.48, top: 'bar', viewfinder: true, bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
     case RetroFilter.sixteenMm:
       return _cam(size: size, bodyW: 0.85, bodyH: 0.5, lensD: 0.48, top: 'reel', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
     case RetroFilter.slideHolder:
       return _cam(size: size, bodyW: 0.8, bodyH: 0.5, lensD: 0.38, top: 'slide', bodyColor: _dark, flare: const Color(0xFF4FC3F7));
     case RetroFilter.cinemaKino:
-      return _cam(size: size, bodyW: 0.85, bodyH: 0.5, lensD: 0.48, lensAlign: Alignment.centerRight, top: 'reel', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
+      return _cam(size: size, bodyW: 0.85, bodyH: 0.5, lensD: 0.48, top: 'reel', bodyColor: _dark, lensRing: Colors.red, flare: Colors.red);
     case RetroFilter.classicSlide:
-      return _cam(size: size, bodyW: 0.85, bodyH: 0.55, lensD: 0.43, lensAlign: Alignment.centerLeft, top: 'slide', bodyColor: _cream, flare: const Color(0xFFFFD54A));
+      return _cam(size: size, bodyW: 0.85, bodyH: 0.55, lensD: 0.43, top: 'slide', bodyColor: _cream, flare: const Color(0xFFFFD54A));
     case RetroFilter.crossProcess:
       return _cam(size: size, bodyW: 0.9, bodyH: 0.65, lensD: 0.52, top: 'prism', accent: Colors.red, bodyColor: const Color(0xFF7E57C2), flare: const Color(0xFFB39DDB));
     case RetroFilter.monoClassic:
