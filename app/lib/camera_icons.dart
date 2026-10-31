@@ -72,11 +72,22 @@ Widget _cam({
   Color flare = _offWhite,
 }) {
   Widget? topWidget;
+  // Height of the top element, as a fraction of size, so the body
+  // can be centred exactly and the top placed above it. The old
+  // Column centred the top-plus-body group, which pushed every
+  // body with a top element below the card centre by a different
+  // amount (bar 2.7px, finder 3.1px, prism 4.1px, slide 6.7px at
+  // 36px), so icons in one row sat at different heights and read
+  // as off-centre, worst in the Inst section where every icon
+  // has a bar or finder top.
+  double topH = 0;
   switch (top) {
     case 'prism':
+      topH = 0.16;
       topWidget = Container(width: size * bodyW * 0.45, height: size * 0.16, decoration: BoxDecoration(color: bodyColor, borderRadius: BorderRadius.vertical(top: Radius.circular(size * 0.12))));
       break;
     case 'reel':
+      topH = 0.38;
       topWidget = Container(
         width: size * 0.38,
         height: size * 0.38,
@@ -92,9 +103,11 @@ Widget _cam({
       );
       break;
     case 'bar':
+      topH = 0.08;
       topWidget = Container(width: size * bodyW * 0.7, height: size * 0.08, decoration: BoxDecoration(color: bodyColor, borderRadius: BorderRadius.circular(size * 0.06)));
       break;
     case 'slide':
+      topH = 0.30;
       topWidget = Container(
         width: size * 0.42,
         height: size * 0.3,
@@ -103,6 +116,7 @@ Widget _cam({
       );
       break;
     case 'sprocket':
+      topH = 0.18;
       topWidget = Container(
         width: size * 0.7,
         height: size * 0.18,
@@ -114,6 +128,7 @@ Widget _cam({
       );
       break;
     case 'finder':
+      topH = 0.10;
       topWidget = Container(width: size * 0.3, height: size * 0.1, decoration: BoxDecoration(color: bodyColor, borderRadius: BorderRadius.circular(size * 0.06)));
       break;
     default:
@@ -133,18 +148,26 @@ Widget _cam({
           ],
         ),
   );
+  // Body exactly centred in the box, top element above it with a
+  // small overlap so it reads as attached to the body, not floating.
+  // The overlap also keeps tall tops (reel) inside the box: with no
+  // overlap the reel would stick out by about 7px at 36px.
+  final bodyTop = (size - size * bodyH) / 2;
+  final topTop = bodyTop + topH * size * 0.3 - topH * size;
   return SizedBox(
     width: size,
     height: size,
-    child: Center(
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          ?topWidget,
-          if (topWidget != null) SizedBox(height: size * 0.07),
-          body,
-        ],
-      ),
+    child: Stack(
+      children: [
+        Align(alignment: Alignment.center, child: body),
+        if (topWidget != null)
+          Positioned(
+            left: 0,
+            right: 0,
+            top: topTop,
+            child: Center(child: topWidget),
+          ),
+      ],
     ),
   );
 }

@@ -84,6 +84,40 @@ Future<bool> _saveVideoToPhoneGallery(String path) async {
   }
 }
 
+/// Atomically replace [dest] with [filtered]: move the original
+/// aside first (a .bak name, invisible to the Album listing), move
+/// the filtered file into place, and delete the backup only on
+/// success. On any failure the original is restored and the temp is
+/// cleaned up, so the user keeps the unfiltered recording instead
+/// of losing everything. Returns true when the filtered file is in
+/// place, false when the original was kept. Throws only when the
+/// original itself could not be restored, which the caller reports
+/// as a failed save.
+Future<bool> atomicReplaceVideo(File dest, File filtered) async {
+  final backup = File('${dest.path}.bak');
+  try {
+    await dest.rename(backup.path);
+    await filtered.rename(dest.path);
+    await backup.delete();
+    return true;
+  } catch (_) {
+    if (await backup.exists()) {
+      try {
+        await backup.rename(dest.path);
+      } catch (_) {}
+    }
+    if (await filtered.exists()) {
+      try {
+        await filtered.delete();
+      } catch (_) {}
+    }
+    if (!await dest.exists()) {
+      throw StateError('Video replace failed and original could not be restored');
+    }
+    return false;
+  }
+}
+
 /// Apply the recorded filter to a video file with ffmpeg, writing to
 /// [outputPath]. Returns true only when ffmpeg succeeded and the
 /// output file exists. On any failure the caller keeps the original
@@ -136,6 +170,125 @@ int capturedMillis(File file) {
     return file.statSync().modified.millisecondsSinceEpoch;
   } catch (_) {
     return 0;
+  }
+}
+
+/// Modified time in millis, or 0 if the file vanished or cannot be
+/// statted. Used by the Album sort so one bad file cannot fail the
+/// whole list.
+int modifiedMillis(File file) {
+  try {
+    return file.statSync().modified.millisecondsSinceEpoch;
+  } catch (_) {
+    return 0;
+  }
+}
+
+/// Header dimensions without decoding, for JPEG, PNG, and GIF.
+/// Null when the format is unknown or the header is malformed.
+(int, int)? _headerDimensions(Uint8List bytes) {
+  int be16(int at) => (bytes[at] << 8) | bytes[at + 1];
+  int le16(int at) => bytes[at] | (bytes[at + 1] << 8);
+  // PNG: signature, then IHDR width/height at offsets 16 and 20.
+  if (bytes.length >= 24 &&
+      bytes[0] == 0x89 && bytes[1] == 0x50 && bytes[2] == 0x4E && bytes[3] == 0x47 &&
+      bytes[12] == 0x49 && bytes[13] == 0x48 && bytes[14] == 0x44 && bytes[15] == 0x52) {
+    final w = (bytes[16] << 24) | (bytes[17] << 16) | (bytes[18] << 8) | bytes[19];
+    final h = (bytes[20] << 24) | (bytes[21] << 16) | (bytes[22] << 8) | bytes[23];
+    if (w > 0 && h > 0) return (w, h);
+    return null;
+  }
+  // GIF: "GIF87a"/"GIF89a", little-endian width/height at 6 and 8.
+  if (bytes.length >= 10 && bytes[0] == 0x47 && bytes[1] == 0x49 && bytes[2] == 0x46) {
+    final w = le16(6);
+    final h = le16(8);
+    if (w > 0 && h > 0) return (w, h);
+    return null;
+  }
+  // JPEG: walk markers to the SOF segment, which holds height then
+  // width. Stops at SOS (scan data follows) or on any malformed
+  // segment, so it never reads past the header.
+  if (bytes.length >= 4 && bytes[0] == 0xFF && bytes[1] == 0xD8) {
+    var i = 2;
+    while (i + 9 < bytes.length) {
+      if (bytes[i] != 0xFF) return null;
+      final marker = bytes[i + 1];
+      if (marker == 0xD9 || marker == 0xDA) return null;
+      if (marker == 0x01 || (marker >= 0xD0 && marker <= 0xD7)) {
+        i += 2;
+        continue;
+      }
+      if (i + 4 > bytes.length) return null;
+      final len = be16(i + 2);
+      if (len < 2 || i + 2 + len > bytes.length) return null;
+      if (marker == 0xC0 || marker == 0xC1 || marker == 0xC2) {
+        if (len < 7) return null;
+        final h = be16(i + 5);
+        final w = be16(i + 7);
+        if (w > 0 && h > 0) return (w, h);
+        return null;
+      }
+      i += 2 + len;
+    }
+  }
+  return null;
+}
+
+/// Cap an image's longest edge, for untrusted inputs: a photo
+/// imported from the phone gallery can be a 200MP S23 Ultra shot,
+/// and decoding plus per-pixel processing at that size would
+/// allocate hundreds of megabytes per copy and OOM the app. 4000px
+/// keeps plenty of quality for a phone photo while bounding memory.
+/// Returns the original bytes unchanged when the header proves the
+/// image is already small enough. Anything else goes through a
+/// sampled dart:ui decode bounded by maxDim, so a crafted file a
+/// few kilobytes large with enormous declared dimensions never
+/// allocates the full frame: the old version decoded fully first
+/// and only then compared sizes, which is exactly the bomb.
+/// Throws on undecodable input; every caller catches and shows a
+/// message, so a bad file fails gracefully instead of crashing.
+Future<Uint8List> capImageBytes(Uint8List bytes, {int maxDim = 4000}) async {
+  final dims = _headerDimensions(bytes);
+  if (dims != null && dims.$1 <= maxDim && dims.$2 <= maxDim) return bytes;
+  // Only one target dimension at a time: passing both width and
+  // height makes the codec stretch the image to exactly that box
+  // instead of preserving aspect (caught by the cap test, which
+  // got a square 4000x4000 from an 8000x4000 source). With the
+  // header known, target the longest edge. Without it, target the
+  // width first and re-decode by height if the result is still
+  // too tall; both decodes stay bounded by maxDim.
+  Future<ui.Image> decodeCapped({int? targetWidth, int? targetHeight}) async {
+    final codec = await ui.instantiateImageCodec(bytes, targetWidth: targetWidth, targetHeight: targetHeight);
+    return (await codec.getNextFrame()).image;
+  }
+
+  ui.Image image;
+  if (dims != null) {
+    image = await decodeCapped(
+      targetWidth: dims.$1 >= dims.$2 ? maxDim : null,
+      targetHeight: dims.$1 >= dims.$2 ? null : maxDim,
+    );
+  } else {
+    image = await decodeCapped(targetWidth: maxDim);
+    if (image.height > maxDim) {
+      image.dispose();
+      image = await decodeCapped(targetHeight: maxDim);
+    }
+  }
+  try {
+    // Unknown format that turns out small: keep the original bytes,
+    // no quality loss from a needless re-encode.
+    if (dims == null && image.width <= maxDim && image.height <= maxDim) return bytes;
+    final png = await image.toByteData(format: ui.ImageByteFormat.png);
+    if (png == null) throw StateError('Could not read image');
+    final decoded = img.decodeImage(png.buffer.asUint8List());
+    if (decoded == null) throw StateError('Could not decode image');
+    final fitted = decoded.width > maxDim || decoded.height > maxDim
+        ? (decoded.width >= decoded.height ? img.copyResize(decoded, width: maxDim) : img.copyResize(decoded, height: maxDim))
+        : decoded;
+    return Uint8List.fromList(img.encodeJpg(fitted, quality: 92));
+  } finally {
+    image.dispose();
   }
 }
 
@@ -377,11 +530,16 @@ Uint8List _thumbIsolateJob(Map<String, Object> job) {
   // about 4x the pixel work per thumb, 39 times, while the user
   // scrolls. Downscale to 128px first: still twice the display
   // size, a quarter of the filter cost.
+  // Thumbs are colour only, no frame: a white instant border or a
+  // golf grid behind the card icon made the card look off-balance
+  // (the frame is asymmetric once cover-cropped to a square), and
+  // the icon itself already shows the multi-lens or instant idea.
+  // Saved photos still get their full frame.
   final decoded = img.decodeImage(bytes);
-  final small = decoded == null
-      ? bytes
-      : Uint8List.fromList(img.encodeJpg(img.copyResize(decoded, width: 128), quality: 80));
-  return processPhotoBytes(small, RetroFilter.values[index]);
+  if (decoded == null) return processPhotoBytes(bytes, RetroFilter.values[index]);
+  final small = img.copyResize(decoded, width: 128);
+  final coloured = applyFilter(small, RetroFilter.values[index], border: false);
+  return Uint8List.fromList(img.encodeJpg(coloured, quality: 80));
 }
 
 // Capture processing on an isolate, with the viewfinder filter and
@@ -443,9 +601,14 @@ Uint8List darkroomIsolateJob(Map<String, dynamic> job) {
   );
 }
 
-Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, VoidCallback? onLongPress}) {
+Widget _cameraCard({required RetroFilter filter, required bool selected, required Uint8List? thumb, required VoidCallback onTap, VoidCallback? onLongPress, double width = 76}) {
+  // Card width is adaptive on the picker page (see PickerPage), so
+  // the icon box and icon scale with it instead of staying fixed:
+  // 64px box and 36px icon are the proportions at the old 76px card.
+  final box = width * 0.84;
+  final iconSize = width * 0.47;
   return SizedBox(
-    width: 76,
+    width: width,
     child: GestureDetector(
       onTap: onTap,
       onLongPress: onLongPress,
@@ -453,8 +616,8 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
         mainAxisSize: MainAxisSize.min,
         children: [
           Container(
-            width: 64,
-            height: 64,
+            width: box,
+            height: box,
             decoration: const BoxDecoration(
               borderRadius: BorderRadius.all(Radius.circular(24)),
             ),
@@ -468,13 +631,13 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 // coloured icon centred in it, concentric, for every filter.
                 Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF2A2A2A), Color(0xFF000000)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
                 if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
-                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, filter: false, child: Center(child: _filterIcon(filter, 36)))),
+                Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, filter: false, child: Center(child: _filterIcon(filter, iconSize)))),
               ],
             )),
           ),
         const SizedBox(height: 6),
         SizedBox(
-          width: 76,
+          width: width,
           child: Text(filter.label, textAlign: TextAlign.center, maxLines: 2, overflow: TextOverflow.ellipsis, style: TextStyle(fontSize: 10, height: 1.4, fontWeight: selected ? FontWeight.bold : FontWeight.w500, color: selected ? Color(0xFFF2F2F7) : Colors.white70)),
         ),
         ],
@@ -594,20 +757,34 @@ class _PickerPageState extends State<PickerPage> {
                     children: [
                       Center(child: Text(category, textAlign: TextAlign.center, style: const TextStyle(fontSize: 20, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 0.5, color: Color(0xFFF2F2F7)))),
                       const SizedBox(height: 16),
-                      Wrap(
-                        alignment: WrapAlignment.center,
-                        runAlignment: WrapAlignment.center,
-                        spacing: 12,
-                        runSpacing: 16,
-                        children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
-                          return _cameraCard(
-                            filter: filter,
-                            selected: false,
-                            thumb: _thumbs[filter],
-                            onTap: () => Navigator.of(context).pop(filter),
-                            onLongPress: () => setState(() => _hidden.add(filter)),
+                      // Adaptive grid: cards fill the row on any phone
+                      // width instead of leaving a trailing gap. The
+                      // old fixed 76px cards left up to 100px empty on
+                      // narrow phones (3 per row in a 334px panel) and
+                      // looked cramped on wide ones, which read as
+                      // poor responsiveness.
+                      LayoutBuilder(
+                        builder: (context, constraints) {
+                          final inner = constraints.maxWidth;
+                          final cols = (inner / 88).floor().clamp(3, 5);
+                          final cardWidth = (inner - (cols - 1) * 12) / cols;
+                          return Wrap(
+                            alignment: WrapAlignment.center,
+                            runAlignment: WrapAlignment.center,
+                            spacing: 12,
+                            runSpacing: 16,
+                            children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
+                              return _cameraCard(
+                                filter: filter,
+                                selected: false,
+                                thumb: _thumbs[filter],
+                                width: cardWidth,
+                                onTap: () => Navigator.of(context).pop(filter),
+                                onLongPress: () => setState(() => _hidden.add(filter)),
+                              );
+                            }).toList(),
                           );
-                        }).toList(),
+                        },
                       ),
                     ],
                   ),
@@ -682,6 +859,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   int _countdown = 0;
   bool _busy = false;
   String? _error;
+  bool _permissionPermanentlyDenied = false;
 
   @override
   void initState() {
@@ -719,8 +897,17 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         // which will report its own error with a Grant button.
         final statuses = await [Permission.camera, Permission.microphone].request().timeout(const Duration(seconds: 5), onTimeout: () => <Permission, PermissionStatus>{});
         if (statuses[Permission.camera] != null && statuses[Permission.camera] != PermissionStatus.granted) {
+          // A permanent denial used to be a dead end: the Grant
+          // button just re-requested forever, and the system never
+          // shows the prompt again. Route that case to Settings.
+          final permanent = statuses[Permission.camera] == PermissionStatus.permanentlyDenied;
           if (mounted) {
-            setState(() => _error = 'Camera permission denied. Tap Grant permission below, then allow Camera and Microphone.');
+            setState(() {
+              _permissionPermanentlyDenied = permanent;
+              _error = permanent
+                  ? 'Camera permission is blocked. Open Settings and allow Camera and Microphone, then come back.'
+                  : 'Camera permission denied. Tap Grant permission below, then allow Camera and Microphone.';
+            });
           }
           return;
         }
@@ -733,6 +920,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       setState(() {
         _cameras = cameras;
         _error = cameras.isEmpty ? 'No camera found on this device.' : null;
+        _permissionPermanentlyDenied = false;
       });
       if (cameras.isNotEmpty) {
         await _startCamera(0);
@@ -743,6 +931,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 
   Future<void> _restartCamera() async {
+    if (!mounted) return;
+    // Dispose before dropping: the old code nulled the controller
+    // without disposing it, so the old CameraX session leaked and
+    // repeated restarts could exhaust camera sessions.
+    final old = _controller;
+    await old?.dispose();
     if (!mounted) return;
     setState(() {
       _controller = null;
@@ -766,7 +960,18 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       await controller.initialize();
       await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
     } catch (e) {
-      if (mounted) setState(() => _error = 'Camera failed to start: $e');
+      // Clear the state controller too: _startCamera already disposed
+      // the old controller above, but _controller still pointed at
+      // it, and a disposed controller still reports isInitialized,
+      // so the build branch rendered a black, stuck preview until
+      // Restart. Nulling it shows the error UI instead.
+      await controller.dispose();
+      if (mounted) {
+        setState(() {
+          _controller = null;
+          _error = 'Camera failed to start: $e';
+        });
+      }
       return;
     }
     var minZoom = 1.0;
@@ -871,8 +1076,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       final filtered = File('${dest.path}.filtered.mp4');
       final ok = await _applyVideoFilter(dest.path, filtered.path, _recordFilter, tempAdjust: _recordTemp, exposureAdjust: _recordExposure, saturationAdjust: _recordSaturation, lutIntensity: _recordLut);
       if (ok) {
-        await dest.delete();
-        await filtered.rename(dest.path);
+        await atomicReplaceVideo(dest, filtered);
       } else if (await filtered.exists()) {
         await filtered.delete();
       }
@@ -1041,13 +1245,20 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 
   Future<void> _importPhoto() async {
-    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (picked == null || !mounted) return;
-    final bytes = await picked.readAsBytes();
-    // Import follows the same rule as capture: save straight away
-    // with the current filter and settings, and edit it later in
-    // the Album viewer if needed.
-    await _saveCapturedPhoto(bytes);
+    try {
+      final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (picked == null || !mounted) return;
+      // Cap before processing: an imported gallery photo can be far
+      // larger than any camera capture, and full-resolution processing
+      // at 200MP would OOM. Import follows the same rule as capture
+      // otherwise: save straight away with the current filter and
+      // settings, and edit it later in the Album viewer if needed.
+      await _saveCapturedPhoto(await capImageBytes(await picked.readAsBytes()));
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Import failed: $e')));
+      }
+    }
   }
 
   Future<void> _openCameraManager() async {
@@ -1204,11 +1415,23 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                           Text(_error!, textAlign: TextAlign.center),
                                           const SizedBox(height: 16),
                                           ElevatedButton(
-                                            onPressed: () {
-                                              setState(() => _error = null);
-                                              _initCamera();
+                                            onPressed: () async {
+                                              if (_permissionPermanentlyDenied) {
+                                                // After the user comes back from
+                                                // Settings, retry immediately so
+                                                // a fresh grant clears the error
+                                                // instead of leaving this screen up.
+                                                await openAppSettings();
+                                                if (mounted) {
+                                                  setState(() => _error = null);
+                                                  _initCamera();
+                                                }
+                                              } else {
+                                                setState(() => _error = null);
+                                                _initCamera();
+                                              }
                                             },
-                                            child: const Text('Grant permission'),
+                                            child: Text(_permissionPermanentlyDenied ? 'Open Settings' : 'Grant permission'),
                                           ),
                                         ],
                                       ),
@@ -1243,7 +1466,135 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     pw = photoWidth;
                                     ph = photoWidth / previewAspect;
                                   }
-                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: pw, maxHeight: ph, alignment: Alignment.center, child: CameraPreview(controller)));
+                                  // One live tile: the colour-filtered camera
+                                  // texture, cover-sized to a box of the
+                                  // given size and aspect, cropped by that
+                                  // box. The same controller texture can be
+                                  // shown in several Texture widgets at
+                                  // once, which is what makes the multi-lens
+                                  // layouts below possible.
+                                  Widget liveTile(double tileW, double tileH, double tileAspect) {
+                                    final double tpw;
+                                    final double tph;
+                                    if (previewAspect >= tileAspect) {
+                                      tph = tileH;
+                                      tpw = tileH * previewAspect;
+                                    } else {
+                                      tpw = tileW;
+                                      tph = tileW / previewAspect;
+                                    }
+                                    return SizedBox(
+                                      width: tileW,
+                                      height: tileH,
+                                      child: ClipRRect(
+                                        child: ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: tpw, maxHeight: tph, alignment: Alignment.center, child: CameraPreview(controller))),
+                                      ),
+                                    );
+                                  }
+                                  // Live frames: until now the viewfinder
+                                  // only showed filter colour, never the
+                                  // frame, so multi-lens filters (golf
+                                  // 2x2, 3D side-by-side, half divider)
+                                  // and instant/slide/sprocket borders
+                                  // looked like they did nothing until
+                                  // after capture. The saved photo still
+                                  // gets the full frame from the filter
+                                  // pipeline; this only previews it live.
+                                  // Square instant shows its white border
+                                  // live, but its square crop only happens
+                                  // on save.
+                                  // Video mode always shows a single
+                                  // preview, even for a frame filter:
+                                  // recorded video gets colour only from
+                                  // ffmpeg, never the frame, so showing
+                                  // a golf grid live while recording
+                                  // would promise a grid the video
+                                  // will not have.
+                                  switch (_videoMode ? FrameKind.none : _filter.frame) {
+                                    case FrameKind.golf:
+                                      const gap = 3.0;
+                                      final tileW = (photoWidth - gap) / 2;
+                                      final tileH = (photoHeight - gap) / 2;
+                                      preview = Container(
+                                        width: photoWidth,
+                                        height: photoHeight,
+                                        color: Colors.black,
+                                        child: Column(
+                                          children: [
+                                            Row(children: [liveTile(tileW, tileH, aspect.$1), SizedBox(width: gap, height: tileH), liveTile(tileW, tileH, aspect.$1)]),
+                                            SizedBox(height: gap, width: photoWidth),
+                                            Row(children: [liveTile(tileW, tileH, aspect.$1), SizedBox(width: gap, height: tileH), liveTile(tileW, tileH, aspect.$1)]),
+                                          ],
+                                        ),
+                                      );
+                                      break;
+                                    case FrameKind.threeD:
+                                      const gap = 4.0;
+                                      final tileW = (photoWidth - gap) / 2;
+                                      preview = Container(
+                                        width: photoWidth,
+                                        height: photoHeight,
+                                        color: Colors.black,
+                                        child: Row(children: [liveTile(tileW, photoHeight, tileW / photoHeight), SizedBox(width: gap, height: photoHeight), liveTile(tileW, photoHeight, tileW / photoHeight)]),
+                                      );
+                                      break;
+                                    case FrameKind.half:
+                                      preview = Stack(
+                                        children: [
+                                          liveTile(photoWidth, photoHeight, aspect.$1),
+                                          Center(child: Container(width: 4, height: photoHeight, color: Colors.black)),
+                                        ],
+                                      );
+                                      break;
+                                    case FrameKind.instant:
+                                    case FrameKind.squareInstant:
+                                      final border = (photoWidth < photoHeight ? photoWidth : photoHeight) * 0.06;
+                                      preview = Stack(
+                                        children: [
+                                          liveTile(photoWidth, photoHeight, aspect.$1),
+                                          Positioned.fill(
+                                            child: Container(
+                                              decoration: BoxDecoration(border: Border(left: BorderSide(color: Colors.white, width: border), right: BorderSide(color: Colors.white, width: border), top: BorderSide(color: Colors.white, width: border), bottom: BorderSide(color: Colors.white, width: border * 2))),
+                                            ),
+                                          ),
+                                        ],
+                                      );
+                                      break;
+                                    case FrameKind.slide:
+                                      final border = (photoWidth < photoHeight ? photoWidth : photoHeight) * 0.08;
+                                      preview = Stack(
+                                        children: [
+                                          liveTile(photoWidth, photoHeight, aspect.$1),
+                                          Positioned.fill(
+                                            child: Container(decoration: BoxDecoration(border: Border.all(color: Colors.black, width: border))),
+                                          ),
+                                        ],
+                                      );
+                                      break;
+                                    case FrameKind.sprocket:
+                                      final stripH = photoHeight * 0.08;
+                                      Widget strip() {
+                                        return Container(
+                                          height: stripH,
+                                          color: Colors.black,
+                                          child: Row(
+                                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                                            children: [for (var i = 0; i < 8; i++) Container(width: stripH * 0.5, height: stripH * 0.5, color: Colors.white70)],
+                                          ),
+                                        );
+                                      }
+                                      preview = Stack(
+                                        children: [
+                                          liveTile(photoWidth, photoHeight, aspect.$1),
+                                          Positioned(top: 0, left: 0, right: 0, child: strip()),
+                                          Positioned(bottom: 0, left: 0, right: 0, child: strip()),
+                                        ],
+                                      );
+                                      break;
+                                    case FrameKind.none:
+                                      preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: pw, maxHeight: ph, alignment: Alignment.center, child: CameraPreview(controller)));
+                                      break;
+                                  }
                                 } else {
                                   preview = const Center(child: CircularProgressIndicator());
                                 }
@@ -1902,19 +2253,31 @@ class _DarkroomPageState extends State<DarkroomPage> {
   }
 
   Future<void> _preparePreview() async {
-    final preview = await compute(downscaleIsolateJob, widget.originalBytes);
-    if (!mounted) return;
-    setState(() => _previewBytes = preview);
-    await _reprocess();
+    try {
+      final preview = await compute(downscaleIsolateJob, widget.originalBytes);
+      if (!mounted) return;
+      setState(() => _previewBytes = preview);
+      await _reprocess();
+    } catch (_) {
+      // Downscale failure (corrupt bytes) leaves the full-resolution
+      // original on screen instead of an unhandled error from
+      // initState; _reprocess will report its own failure if the
+      // full process also fails.
+      if (mounted) setState(() => _previewBytes = widget.originalBytes);
+    }
   }
 
   // Edit mode only: downscale for later processing, but do not
   // reprocess yet, so the preview stays the saved photo until the
   // user actually changes a filter, slider, or switch.
   Future<void> _preparePreviewOnly() async {
-    final preview = await compute(downscaleIsolateJob, widget.originalBytes);
-    if (!mounted) return;
-    setState(() => _previewBytes = preview);
+    try {
+      final preview = await compute(downscaleIsolateJob, widget.originalBytes);
+      if (!mounted) return;
+      setState(() => _previewBytes = preview);
+    } catch (_) {
+      if (mounted) setState(() => _previewBytes = widget.originalBytes);
+    }
   }
 
   Future<void> _reprocess() async {
@@ -1939,6 +2302,16 @@ class _DarkroomPageState extends State<DarkroomPage> {
         final out = await compute(darkroomIsolateJob, _darkroomJob(source, doubleSource));
         if (mounted) setState(() => _shown = out);
       } while (_dirty && mounted);
+    } catch (e) {
+      // A corrupt or unprocessable photo must not crash Darkroom:
+      // the old code had try/finally with no catch, so a compute
+      // failure travelled up through unawaited callers (initState,
+      // the 100ms debounce) as an unhandled async error. Keep the
+      // last good preview and tell the user, instead of a red
+      // screen or a silent freeze.
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not process this photo: $e')));
+      }
     } finally {
       _processing = false;
       if (mounted) setState(() => _busy = false);
@@ -1946,16 +2319,22 @@ class _DarkroomPageState extends State<DarkroomPage> {
   }
 
   Future<void> _pickDouble() async {
-    final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
-    if (picked == null) return;
-    final bytes = await picked.readAsBytes();
-    final preview = await compute(downscaleIsolateJob, bytes);
-    if (!mounted) return;
-    setState(() {
-      _doubleBytes = bytes;
-      _previewDoubleBytes = preview;
-    });
-    await _reprocess();
+    try {
+      final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
+      if (picked == null) return;
+      final bytes = await capImageBytes(await picked.readAsBytes());
+      final preview = await compute(downscaleIsolateJob, bytes);
+      if (!mounted) return;
+      setState(() {
+        _doubleBytes = bytes;
+        _previewDoubleBytes = preview;
+      });
+      await _reprocess();
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not use that photo: $e')));
+      }
+    }
   }
 
   Future<void> _save() async {
@@ -1963,9 +2342,15 @@ class _DarkroomPageState extends State<DarkroomPage> {
     // never the downscaled preview shown on screen.
     if (mounted) setState(() => _busy = true);
     try {
+      // Cap the source first: edit-mode originals include photos
+      // saved before any cap existed, and saving those at full
+      // resolution would repeat the oversized-input problem. Very
+      // large edits therefore save at the capped size; ordinary
+      // photos pass through the fast header path unchanged.
+      final saveSource = await capImageBytes(widget.originalBytes);
       // Same full-resolution settings as the preview, on an isolate,
       // so Save does not freeze the UI while a full phone photo processes.
-      final bytes = await compute(darkroomIsolateJob, _darkroomJob(widget.originalBytes, _doubleBytes));
+      final bytes = await compute(darkroomIsolateJob, _darkroomJob(saveSource, _doubleBytes));
       final existing = widget.existingPath;
       if (existing != null) {
         // Edit mode: overwrite the saved photo in place, then pop
@@ -2158,25 +2543,33 @@ class _CollagePageState extends State<CollagePage> {
   Future<List<File>> _files() async {
     final dir = await _galleryDir();
     final list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg')).toList();
-    list.sort((a, b) => b.statSync().modified.compareTo(a.statSync().modified));
+    list.sort((a, b) => modifiedMillis(b).compareTo(modifiedMillis(a)));
     return list;
   }
 
   Future<void> _create(List<File> files) async {
-    final chosen = files.where((f) => _selected.contains(f.path)).toList();
-    if (chosen.length < 2) return;
-    final bytes = <Uint8List>[];
-    for (final f in chosen) {
-      bytes.add(await f.readAsBytes());
-    }
-    final collage = makeCollage(bytes);
-    final dir = await _galleryDir();
-    final collageName = 'collage_${DateTime.now().millisecondsSinceEpoch}.jpg';
-    await File('${dir.path}/$collageName').writeAsBytes(collage);
-    final savedToPhotos = await _savePhotoToPhoneGallery(collage, collageName.replaceAll('.jpg', ''));
-    if (mounted) {
-      setState(() => _result = collage);
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
+    try {
+      final chosen = files.where((f) => _selected.contains(f.path)).toList();
+      if (chosen.length < 2) return;
+      final bytes = <Uint8List>[];
+      for (final f in chosen) {
+        // Cap each input: an uncapped 20-photo collage of large
+        // photos built an output tens of thousands of pixels tall.
+        bytes.add(await capImageBytes(await f.readAsBytes()));
+      }
+      final collage = makeCollage(bytes);
+      final dir = await _galleryDir();
+      final collageName = 'collage_${DateTime.now().millisecondsSinceEpoch}.jpg';
+      await File('${dir.path}/$collageName').writeAsBytes(collage);
+      final savedToPhotos = await _savePhotoToPhoneGallery(collage, collageName.replaceAll('.jpg', ''));
+      if (mounted) {
+        setState(() => _result = collage);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not create collage: $e')));
+      }
     }
   }
 
@@ -2222,7 +2615,10 @@ class _CollagePageState extends State<CollagePage> {
                       child: Stack(
                         fit: StackFit.expand,
                         children: [
-                          Image.file(file, fit: BoxFit.cover),
+                          // Decode at tile size, not full resolution:
+                          // grid tiles used to decode whole 4000px
+                          // photos for every visible cell.
+                          Image.file(file, fit: BoxFit.cover, cacheWidth: 400),
                           if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Color(0xFFF2F2F7))),
                         ],
                       ),
@@ -2282,6 +2678,14 @@ class _AlbumPageState extends State<AlbumPage> {
   bool _searchActive = false;
   String _searchQuery = '';
   final TextEditingController _searchController = TextEditingController();
+  // Cached list future: the old code called _loadAllFiles() in the
+  // FutureBuilder, so every rebuild re-listed the directory on the
+  // UI thread. Reload only when the list can actually have changed.
+  Future<List<File>>? _filesFuture;
+
+  void _refreshFiles() {
+    if (mounted) setState(() => _filesFuture = _loadAllFiles());
+  }
 
   @override
   void dispose() {
@@ -2292,6 +2696,7 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   void initState() {
     super.initState();
+    _filesFuture = _loadAllFiles();
     _loadFavoriteNames().then((names) {
       if (mounted) setState(() => _favorites = names);
     });
@@ -2301,11 +2706,51 @@ class _AlbumPageState extends State<AlbumPage> {
     final dir = await _galleryDir();
     var list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg') || f.path.toLowerCase().endsWith('.mp4')).toList();
     list.sort((a, b) {
-      final av = _sort == _GallerySort.added ? a.statSync().modified.millisecondsSinceEpoch : capturedMillis(a);
-      final bv = _sort == _GallerySort.added ? b.statSync().modified.millisecondsSinceEpoch : capturedMillis(b);
+      // One file deleted or changed mid-sort must not fail the whole
+      // Album list: the old direct statSync threw, and the
+      // FutureBuilder showed an error instead of the other photos.
+      final av = _sort == _GallerySort.added ? modifiedMillis(a) : capturedMillis(a);
+      final bv = _sort == _GallerySort.added ? modifiedMillis(b) : capturedMillis(b);
       return _newestFirst ? bv.compareTo(av) : av.compareTo(bv);
     });
     return list;
+  }
+
+  Future<void> _confirmAndDeleteSelected() async {
+    // Select-mode delete used to run on a single tap with no
+    // confirmation: one mis-tap permanently lost several photos.
+    final count = _selected.length;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: Text('Delete $count photos?'),
+        content: const Text('This removes them from the Camellia Album. Copies in phone Photos, if you saved them there, are not deleted.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('Delete', style: TextStyle(color: Colors.redAccent))),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final dir = await _galleryDir();
+      for (final name in _selected.toList()) {
+        final file = File('${dir.path}/$name');
+        if (await file.exists()) await file.delete();
+      }
+      final names = _favorites..removeAll(_selected);
+      await _saveFavoriteNames(names);
+      if (mounted) {
+        _favorites = names;
+        _selected.clear();
+        _selectMode = false;
+        _refreshFiles();
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not delete: $e')));
+      }
+    }
   }
 
   List<File> _applyFilter(List<File> all) {
@@ -2372,8 +2817,14 @@ class _AlbumPageState extends State<AlbumPage> {
             shrinkWrap: true,
             children: [
               const Padding(padding: EdgeInsets.fromLTRB(16, 16, 16, 4), child: Text('Filter', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold))),
-              item('Date Added', _sort == _GallerySort.added, () => setState(() => _sort = _GallerySort.added)),
-              item('Date Captured', _sort == _GallerySort.captured, () => setState(() => _sort = _GallerySort.captured)),
+              item('Date Added', _sort == _GallerySort.added, () {
+                _sort = _GallerySort.added;
+                _refreshFiles();
+              }),
+              item('Date Captured', _sort == _GallerySort.captured, () {
+                _sort = _GallerySort.captured;
+                _refreshFiles();
+              }),
               const Divider(color: Colors.white24),
               item('All Items', _filter == _GalleryFilter.all, () => setState(() => _filter = _GalleryFilter.all)),
               item('Photos', _filter == _GalleryFilter.photos, () => setState(() => _filter = _GalleryFilter.photos)),
@@ -2384,15 +2835,22 @@ class _AlbumPageState extends State<AlbumPage> {
               const Padding(padding: EdgeInsets.fromLTRB(16, 4, 16, 4), child: Text('View Options', style: TextStyle(color: Colors.white70))),
               item('Grid: 3 across', _columns == 3, () => setState(() => _columns = 3)),
               item('Grid: 4 across', _columns == 4, () => setState(() => _columns = 4)),
-              item('Newest first', _newestFirst, () => setState(() => _newestFirst = true)),
-              item('Oldest first', !_newestFirst, () => setState(() => _newestFirst = false)),
+              item('Newest first', _newestFirst, () {
+                _newestFirst = true;
+                _refreshFiles();
+              }),
+              item('Oldest first', !_newestFirst, () {
+                _newestFirst = false;
+                _refreshFiles();
+              }),
               const Divider(color: Colors.white24),
-              item('Remove Filter', _filter == _GalleryFilter.all && _sort == _GallerySort.added && _newestFirst && _columns == 3, () => setState(() {
-                    _filter = _GalleryFilter.all;
-                    _sort = _GallerySort.added;
-                    _newestFirst = true;
-                    _columns = 3;
-                  })),
+              item('Remove Filter', _filter == _GalleryFilter.all && _sort == _GallerySort.added && _newestFirst && _columns == 3, () {
+                _filter = _GalleryFilter.all;
+                _sort = _GallerySort.added;
+                _newestFirst = true;
+                _columns = 3;
+                _refreshFiles();
+              }),
               const SizedBox(height: 16),
             ],
           ),
@@ -2407,7 +2865,7 @@ class _AlbumPageState extends State<AlbumPage> {
     return Scaffold(
       backgroundColor: Colors.black,
       body: FutureBuilder<List<File>>(
-        future: _loadAllFiles(),
+        future: _filesFuture,
         builder: (context, snap) {
           if (!snap.hasData) {
             return const Center(child: CircularProgressIndicator());
@@ -2456,7 +2914,10 @@ class _AlbumPageState extends State<AlbumPage> {
                                   final changed = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => GalleryViewerPage(files: files, initialIndex: i)));
                                   if (changed == true && context.mounted) {
                                     final names = await _loadFavoriteNames();
-                                    if (context.mounted) setState(() => _favorites = names);
+                                    if (context.mounted) {
+                                      _favorites = names;
+                                      _refreshFiles();
+                                    }
                                   }
                                 },
                                 child: Stack(
@@ -2472,7 +2933,7 @@ class _AlbumPageState extends State<AlbumPage> {
                                         child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
                                       )
                                     else
-                                      Image.file(file, fit: BoxFit.cover),
+                                      Image.file(file, fit: BoxFit.cover, cacheWidth: 400),
                                     // Thin cell border, so even a black
                                     // photo or video still shows its
                                     // own grid cell boundary.
@@ -2609,24 +3070,7 @@ class _AlbumPageState extends State<AlbumPage> {
                             children: [
                               Expanded(child: Text('${_selected.length} selected', textAlign: TextAlign.center, style: const TextStyle(color: Colors.white))),
                             TextButton(
-                              onPressed: _selected.isEmpty
-                                  ? null
-                                  : () async {
-                                      final dir = await _galleryDir();
-                                      for (final name in _selected.toList()) {
-                                        final file = File('${dir.path}/$name');
-                                        if (await file.exists()) await file.delete();
-                                      }
-                                      final names = _favorites..removeAll(_selected);
-                                      await _saveFavoriteNames(names);
-                                      if (context.mounted) {
-                                        setState(() {
-                                          _favorites = names;
-                                          _selected.clear();
-                                          _selectMode = false;
-                                        });
-                                      }
-                                    },
+                              onPressed: _selected.isEmpty ? null : _confirmAndDeleteSelected,
                               child: const Text('Delete', style: TextStyle(color: Colors.redAccent)),
                             ),
                             TextButton(
@@ -2765,7 +3209,7 @@ class _AlbumPageState extends State<AlbumPage> {
                             ? Container(color: Colors.white12, child: const Icon(Icons.photo, color: Colors.white54))
                             : isVideo
                                 ? Container(color: Colors.black54, child: const Center(child: Icon(Icons.play_circle_fill, color: Colors.white70)))
-                                : Image.file(cover, fit: BoxFit.cover),
+                                : Image.file(cover, fit: BoxFit.cover, cacheWidth: 128),
                       ),
                     ),
                     const SizedBox(width: 12),
@@ -2863,27 +3307,55 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
   }
 
   Future<void> _deleteCurrent() async {
-    final file = _files[_index];
-    await file.delete();
-    final names = _favorites..remove(_baseName(file));
-    await _saveFavoriteNames(names);
-    if (mounted) Navigator.of(context).pop(true);
+    // Delete used to run on a single tap with no confirmation and
+    // no error handling: one mis-tap permanently lost the internal
+    // copy. Confirm first, and never crash on a vanished file.
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (c) => AlertDialog(
+        title: const Text('Delete this photo?'),
+        content: const Text('This removes it from the Camellia Album. A copy in phone Photos, if you saved one there, is not deleted.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('Cancel')),
+          TextButton(onPressed: () => Navigator.of(c).pop(true), child: const Text('Delete', style: TextStyle(color: Colors.redAccent))),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final file = _files[_index];
+      await file.delete();
+      final names = _favorites..remove(_baseName(file));
+      await _saveFavoriteNames(names);
+      if (mounted) Navigator.of(context).pop(true);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not delete: $e')));
+      }
+    }
   }
 
   Future<void> _saveCurrent() async {
-    final file = _files[_index];
-    final isVideo = file.path.toLowerCase().endsWith('.mp4');
-    final ok = isVideo ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), _baseName(file).replaceAll('.jpg', ''));
-    if (mounted) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok ? 'Saved to Photos' : 'Could not save to Photos')));
+    try {
+      final file = _files[_index];
+      final isVideo = file.path.toLowerCase().endsWith('.mp4');
+      final ok = isVideo ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), _baseName(file).replaceAll('.jpg', ''));
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok ? 'Saved to Photos' : 'Could not save to Photos')));
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save to Photos: $e')));
+      }
     }
   }
 
   Future<void> _editCurrent() async {
-    final file = _files[_index];
-    if (file.path.toLowerCase().endsWith('.mp4')) return;
-    final bytes = await file.readAsBytes();
-    if (!mounted) return;
+    try {
+      final file = _files[_index];
+      if (file.path.toLowerCase().endsWith('.mp4')) return;
+      final bytes = await file.readAsBytes();
+      if (!mounted) return;
     final saved = await Navigator.of(context).push<bool>(
       MaterialPageRoute<bool>(
         builder: (_) => DarkroomPage(
@@ -2894,11 +3366,16 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
         ),
       ),
     );
-    if (saved == true && mounted) {
-      setState(() {
-        _editVersion++;
-        _changed = true;
-      });
+      if (saved == true && mounted) {
+        setState(() {
+          _editVersion++;
+          _changed = true;
+        });
+      }
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not open editor: $e')));
+      }
     }
   }
 
@@ -3069,72 +3546,3 @@ class _ViewerVideoState extends State<_ViewerVideo> {
   }
 }
 
-class VideoPlayerPage extends StatefulWidget {
-  const VideoPlayerPage({super.key, required this.file});
-  final File file;
-  @override
-  State<VideoPlayerPage> createState() => _VideoPlayerPageState();
-}
-
-class _VideoPlayerPageState extends State<VideoPlayerPage> {
-  late final VideoPlayerController _controller;
-  bool _ready = false;
-  String? _videoError;
-
-  @override
-  void initState() {
-    super.initState();
-    _controller = VideoPlayerController.file(widget.file);
-    _controller.initialize().then((_) {
-      if (mounted) {
-        setState(() => _ready = true);
-        _controller.play();
-      }
-    }).catchError((e) {
-      if (mounted) setState(() => _videoError = 'Video failed to play: $e');
-    });
-  }
-
-  @override
-  void dispose() {
-    _controller.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    return Scaffold(
-      appBar: AppBar(
-        title: const Text('Video'),
-        backgroundColor: Colors.black,
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.delete, color: Colors.redAccent),
-            onPressed: () async {
-              await widget.file.delete();
-              if (context.mounted) Navigator.of(context).pop(true);
-            },
-          ),
-        ],
-      ),
-      backgroundColor: Colors.black,
-      body: Center(
-        child: _videoError != null
-            ? Padding(padding: const EdgeInsets.all(24), child: Text(_videoError!, textAlign: TextAlign.center))
-            : _ready
-            ? GestureDetector(
-                onTap: () {
-                  if (_controller.value.isPlaying) {
-                    _controller.pause();
-                  } else {
-                    _controller.play();
-                  }
-                  setState(() {});
-                },
-                child: AspectRatio(aspectRatio: _controller.value.aspectRatio, child: VideoPlayer(_controller)),
-              )
-            : const CircularProgressIndicator(),
-      ),
-    );
-  }
-}
