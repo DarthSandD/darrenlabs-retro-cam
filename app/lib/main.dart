@@ -93,6 +93,16 @@ Future<bool> _saveVideoToPhoneGallery(String path) async {
 /// place, false when the original was kept. Throws only when the
 /// original itself could not be restored, which the caller reports
 /// as a failed save.
+/// Lens name for a zoom ratio. Top-level and public so unit tests in
+/// another library can check the mapping: below 1x is the ultra-wide,
+/// 1x is wide, 2-3x is tele, 5x and up is super tele.
+String lensNameForZoom(double zoom) {
+  if (zoom < 0.99) return 'Ultra-wide';
+  if (zoom < 1.5) return 'Wide';
+  if (zoom < 4.0) return 'Tele';
+  return 'Super tele';
+}
+
 Future<bool> atomicReplaceVideo(File dest, File filtered) async {
   final backup = File('${dest.path}.bak');
   try {
@@ -598,6 +608,10 @@ Uint8List darkroomIsolateJob(Map<String, dynamic> job) {
     nd: job['nd'] as bool,
     beauty: job['beauty'] as bool,
     starburst: job['starburst'] as bool,
+    // Defaults keep older job maps (and tests) working: grain on,
+    // full strength, when the caller does not pass these keys.
+    grainEnabled: job['grain'] as bool? ?? true,
+    grainScale: (job['grainScale'] as num?)?.toDouble() ?? 1.0,
   );
 }
 
@@ -1110,6 +1124,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     return total > 1 ? '$base $n' : base;
   }
 
+  String _currentLensLabel() => '${_lensLabel(_cameraIndex)} · ${lensNameForZoom(_zoomLevel)} ${_zoomLevel.toStringAsFixed(1)}x';
+
   Future<void> _showLensPicker() async {
     if (_cameras.isEmpty) return;
     // Zoom presets, kept to what the active lens actually supports:
@@ -1117,6 +1133,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     // it, and 10x only when the maximum reaches it.
     const presets = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
     final available = presets.where((p) => p >= _minZoom - 0.01 && p <= _maxZoom + 0.01).toList();
+    // Many phones expose only one logical back camera to the plugin
+    // even when they carry several physical lenses, so the lens
+    // choice on those phones IS the zoom: the camera system switches
+    // physical lens as zoom crosses its thresholds. The picker
+    // therefore always offers named lenses, not just camera rows.
+    final backCount = _cameras.where((c) => c.lensDirection == CameraLensDirection.back).length;
     await showModalBottomSheet<void>(
       context: context,
       backgroundColor: const Color(0xFF1C1C1E),
@@ -1130,7 +1152,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
                 const Text('Lenses', style: TextStyle(fontSize: 20, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
+                const SizedBox(height: 4),
+                Text('In use: ${_currentLensLabel()}', style: const TextStyle(fontSize: 13, color: Color(0xFFAEAEB2))),
                 const SizedBox(height: 12),
+                const Text('Camera', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
@@ -1149,15 +1175,22 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   ],
                 ),
                 const SizedBox(height: 16),
-                const Text('Zoom', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
-                const SizedBox(height: 12),
+                const Text('Lens', style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold, color: Color(0xFFF2F2F7))),
+                const SizedBox(height: 4),
+                Text(
+                  backCount > 1
+                      ? 'Pick a camera above, then its lens.'
+                      : 'This phone reports one back camera, so its lenses switch by zoom.',
+                  style: const TextStyle(fontSize: 12, color: Color(0xFFAEAEB2)),
+                ),
+                const SizedBox(height: 8),
                 Wrap(
                   spacing: 8,
                   runSpacing: 8,
                   children: [
                     for (final p in available)
                       ChoiceChip(
-                        label: Text('${p}x'),
+                        label: Text('${lensNameForZoom(p)} · ${p}x'),
                         selected: (_zoomLevel - p).abs() < 0.05,
                         selectedColor: Colors.amber.shade300,
                         labelStyle: TextStyle(color: (_zoomLevel - p).abs() < 0.05 ? Colors.black : const Color(0xFFF2F2F7)),
@@ -1701,7 +1734,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                       child: Container(
                                         padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
                                         decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.25), borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.white24)),
-                                        child: Text('${_zoomLevel.toStringAsFixed(1)}x', style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 12, fontWeight: FontWeight.w500)),
+                                        child: Text('${lensNameForZoom(_zoomLevel)} · ${_zoomLevel.toStringAsFixed(1)}x', style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 12, fontWeight: FontWeight.w500)),
                                       ),
                                     ),
                                   ),
@@ -1710,9 +1743,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             Positioned(
                               top: 10,
                               left: 10,
-                              child: GestureDetector(
-                                onTap: () { if (_recording) return; _showLensPicker(); },
-                                child: Container(width: 36, height: 36, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
+                              child: Semantics(
+                                label: 'Lens picker',
+                                button: true,
+                                child: GestureDetector(
+                                  onTap: () { if (_recording) return; _showLensPicker(); },
+                                  // 48px touch target (checklist step 36); the icon stays 18px.
+                                  child: Container(width: 48, height: 48, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
+                                ),
                               ),
                             ),
                           ],
@@ -1790,7 +1828,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             const SizedBox(height: 14),
                             Padding(
                               padding: const EdgeInsets.symmetric(horizontal: 114),
-                              child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) => setState(() => _lutIntensity = v)),
+                              child: Semantics(label: 'LUT intensity', value: '${(_lutIntensity * 100).round()}%', child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) => setState(() => _lutIntensity = v))),
                             ),
                             const SizedBox(height: 16),
                           ],
@@ -1817,7 +1855,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
                                   GestureDetector(onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())), onLongPress: _importPhoto, child: SizedBox(width: 64, child: Center(child: Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: 0.85))))),
-                                  GestureDetector(
+                                  Semantics(
+                                    label: 'Shutter',
+                                    button: true,
+                                    child: GestureDetector(
                                     onTap: _capture,
                                     onTapDown: (_) => _springShutter(0.92, buttonSpring),
                                     onTapUp: (_) => _springShutter(1.0, popSpring),
@@ -1841,6 +1882,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                         ),
                                       ),
                                     ),
+                                  ),
                                   ),
                                   Tooltip(
                                     message: 'Cameras',
@@ -2072,10 +2114,69 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 }
 
-class _LutIntensityBar extends StatelessWidget {
-  const _LutIntensityBar({required this.value, required this.onChanged});
+/// LUT slider row for Darkroom. Public so widget tests in another
+/// library can pump it: helpers used by tests are public, as with
+/// capturedMillis and atomicReplaceVideo.
+/// The row owns its drag value, so the thumb and the percent label
+/// move at pointer speed while the parent page is NOT rebuilt on
+/// every move: the parent only stores the value and schedules a
+/// debounced reprocess, then rebuilds once on drag end. That is
+/// what makes the slider feel smooth where the old row rebuilt the
+/// whole Darkroom page on every pointer event.
+class LutIntensityRow extends StatefulWidget {
+  const LutIntensityRow({super.key, required this.value, required this.onChanged, required this.onChangeEnd});
   final double value;
   final ValueChanged<double> onChanged;
+  final ValueChanged<double> onChangeEnd;
+  @override
+  State<LutIntensityRow> createState() => _LutIntensityRowState();
+}
+
+class _LutIntensityRowState extends State<LutIntensityRow> {
+  late double _value = widget.value;
+
+  @override
+  void didUpdateWidget(LutIntensityRow oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (widget.value != oldWidget.value && widget.value != _value) {
+      _value = widget.value;
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Row(
+      children: [
+        const SizedBox(width: 40, child: Text('LUT')),
+        Expanded(
+          child: Semantics(
+            label: 'LUT intensity',
+            value: '${(_value * 100).round()}%',
+            child: _LutIntensityBar(
+            value: _value,
+            onChanged: (v) {
+              setState(() => _value = v);
+              widget.onChanged(v);
+            },
+            // Report the row's own latest value, not the bar's
+            // widget value: if frames are dropped at release, the
+            // bar can still hold a stale value while _value is
+            // already the latest drag position.
+            onChangeEnd: (_) => widget.onChangeEnd(_value),
+            ),
+          ),
+        ),
+        SizedBox(width: 44, child: Text('${(_value * 100).round()}%', textAlign: TextAlign.right)),
+      ],
+    );
+  }
+}
+
+class _LutIntensityBar extends StatelessWidget {
+  const _LutIntensityBar({required this.value, required this.onChanged, this.onChangeEnd});
+  final double value;
+  final ValueChanged<double> onChanged;
+  final ValueChanged<double>? onChangeEnd;
 
   @override
   Widget build(BuildContext context) {
@@ -2085,6 +2186,8 @@ class _LutIntensityBar extends StatelessWidget {
         return GestureDetector(
           onPanDown: (d) => onChanged((d.localPosition.dx / w).clamp(0.0, 1.0)),
           onPanUpdate: (d) => onChanged((d.localPosition.dx / w).clamp(0.0, 1.0)),
+          onPanEnd: (_) => onChangeEnd?.call(value),
+          onPanCancel: () => onChangeEnd?.call(value),
           child: Container(
             height: 28,
             color: Colors.transparent,
@@ -2198,6 +2301,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
   bool _colorFlash = false;
   bool _nd = false;
   bool _beauty = false;
+  bool _grainEnabled = true;
   bool _busy = false;
 
   int _reprocessToken = 0;
@@ -2249,6 +2353,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
       'nd': _nd,
       'beauty': _beauty,
       'starburst': _starburst,
+      'grain': _grainEnabled,
+      // Re-editing a saved photo re-applies grain on top of grain the
+      // photo already carries, so edit mode runs at half grain.
+      'grainScale': widget.existingPath != null ? 0.5 : 1.0,
     };
   }
 
@@ -2338,6 +2446,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
   }
 
   Future<void> _save() async {
+    // Double-tap guard (checklist step 35): Save runs a full-resolution
+    // isolate job and writes a phone Photos copy, so a second tap
+    // while one save is running would duplicate the Photos copy.
+    if (_busy) return;
     // Always save the full-resolution original with the current settings,
     // never the downscaled preview shown on screen.
     if (mounted) setState(() => _busy = true);
@@ -2421,17 +2533,16 @@ class _DarkroomPageState extends State<DarkroomPage> {
           ),
           Padding(
             padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-            child: Row(
-              children: [
-                const SizedBox(width: 40, child: Text('LUT')),
-                Expanded(
-                  child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) {
-                    setState(() => _lutIntensity = v);
-                    _scheduleReprocess();
-                  }),
-                ),
-                SizedBox(width: 44, child: Text('${(_lutIntensity * 100).round()}%', textAlign: TextAlign.right)),
-              ],
+            child: LutIntensityRow(
+              value: _lutIntensity,
+              onChanged: (v) {
+                _lutIntensity = v;
+                _scheduleReprocess();
+              },
+              onChangeEnd: (v) {
+                setState(() => _lutIntensity = v);
+                _reprocess();
+              },
             ),
           ),
           Padding(
@@ -2486,6 +2597,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
                 _effectSwitch('Starburst', _starburst, (v) => setState(() => _starburst = v)),
                 _effectSwitch('ND filter', _nd, (v) => setState(() => _nd = v)),
                 _effectSwitch('Beauty smoothing', _beauty, (v) => setState(() => _beauty = v)),
+                _effectSwitch('Grain', _grainEnabled, (v) => setState(() => _grainEnabled = v)),
                 if (_doubleBytes != null)
                   TextButton(
                     onPressed: () {
@@ -2521,6 +2633,8 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v40 - End-user release candidate'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, a named lens picker, and version 40 so it installs over v39.')),
+          ListTile(title: Text('Privacy'), subtitle: Text('Camellia works fully on your device. No account, no analytics, no photos leave your phone, and audio is never recorded.')),
           ListTile(title: Text('v3 - Derived from the full IPA inventory'), subtitle: Text('39 filters, Collage, and this changelog screen. No assets or code were taken from the IPA.')),
           ListTile(title: Text('v2 - Picker, Viewfinder, Darkroom'), subtitle: Text('Camera picker by category, large viewfinder, Darkroom reprocessing, and Album.')),
           ListTile(title: Text('v1 - First original camera'), subtitle: Text('Camera, six original filters, date stamp, double exposure, and gallery.')),
@@ -2618,7 +2732,7 @@ class _CollagePageState extends State<CollagePage> {
                           // Decode at tile size, not full resolution:
                           // grid tiles used to decode whole 4000px
                           // photos for every visible cell.
-                          Image.file(file, fit: BoxFit.cover, cacheWidth: 400),
+                          Image.file(file, fit: BoxFit.cover, cacheWidth: 400, semanticLabel: 'Photo'),
                           if (selected) Container(color: Colors.amber.withValues(alpha: 0.4), child: const Icon(Icons.check_circle, color: Color(0xFFF2F2F7))),
                         ],
                       ),
@@ -2930,10 +3044,10 @@ class _AlbumPageState extends State<AlbumPage> {
                                         // dark grey, not black on
                                         // black, with a play icon.
                                         color: const Color(0xFF2C2C2E),
-                                        child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70)),
+                                        child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70, semanticLabel: 'Video')),
                                       )
                                     else
-                                      Image.file(file, fit: BoxFit.cover, cacheWidth: 400),
+                                      Image.file(file, fit: BoxFit.cover, cacheWidth: 400, semanticLabel: 'Photo'),
                                     // Thin cell border, so even a black
                                     // photo or video still shows its
                                     // own grid cell boundary.
@@ -3272,6 +3386,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
   late int _index;
   Set<String> _favorites = {};
   bool _changed = false;
+  bool _saving = false;
   // Bumped after an Edit save, so the viewer reloads the overwritten
   // file instead of showing the cached image.
   int _editVersion = 0;
@@ -3336,6 +3451,10 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
   }
 
   Future<void> _saveCurrent() async {
+    // Double-tap guard (checklist step 35): saving twice would leave
+    // two copies in phone Photos.
+    if (_saving) return;
+    _saving = true;
     try {
       final file = _files[_index];
       final isVideo = file.path.toLowerCase().endsWith('.mp4');
@@ -3347,6 +3466,8 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not save to Photos: $e')));
       }
+    } finally {
+      _saving = false;
     }
   }
 
@@ -3443,7 +3564,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
               return InteractiveViewer(
                 minScale: 1.0,
                 maxScale: 4.0,
-                child: Center(child: Image.file(item, key: ValueKey('${item.path}-$_editVersion'), fit: BoxFit.contain)),
+                child: Center(child: Image.file(item, key: ValueKey('${item.path}-$_editVersion'), fit: BoxFit.contain, semanticLabel: 'Photo')),
               );
             },
           ),

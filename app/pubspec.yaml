@@ -1,28 +1,32 @@
 name: retrocam
 description: "Darren Labs Camellia - an original vintage camera for Android. Own code, own filters, no copied brand, assets, or proprietary code."
 publish_to: 'none'
-version: 1.0.0+1
+version: 1.0.0+40
 
 environment:
   sdk: ^3.13.5
 
+# Pinned exactly (checklist step 2): these are the versions already
+# resolved in pubspec.lock, so pinning changes nothing that ships,
+# it only stops a future pub get from drifting. The Dart SDK stays
+# a caret range because CI pins Flutter 3.47.7, which pins Dart.
 dependencies:
   flutter:
     sdk: flutter
-  camera: ^0.11.2
-  image: ^4.5.4
-  image_picker: ^1.2.0
-  path_provider: ^2.1.5
-  video_player: ^2.9.0
-  permission_handler: ^12.0.0
-  flutter_displaymode: ^0.7.0
-  ffmpeg_kit_flutter_new: ^4.6.7
-  gal: ^2.3.3
+  camera: 0.11.4
+  image: 4.12.0
+  image_picker: 1.2.4
+  path_provider: 2.1.6
+  video_player: 2.14.1
+  permission_handler: 12.0.3
+  flutter_displaymode: 0.7.0
+  ffmpeg_kit_flutter_new: 4.6.7
+  gal: 2.3.3
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
-  flutter_lints: ^6.0.0
+  flutter_lints: 6.0.0
 
 flutter:
   uses-material-design: true

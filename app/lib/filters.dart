@@ -353,6 +353,8 @@ img.Image _colourPass(
   double tintAdjust = 0,
   double exposureAdjust = 0,
   double saturationAdjust = 0,
+  double grainScale = 1.0,
+  bool grainEnabled = true,
 }) {
   final p = _params[filter]!;
   final temp = p.temp + tempAdjust;
@@ -391,7 +393,14 @@ img.Image _colourPass(
       r *= vig;
       g *= vig;
       b *= vig;
-      final noise = _grainNoise(x, y, filter.index + 1) * p.grain;
+      // Grain, softened for end-user output (v40): sampled in 2px
+      // cells so it reads as film grain instead of digital speckle,
+      // and at half strength. grainEnabled off removes it entirely,
+      // grainScale halves it again when re-editing a photo that
+      // already carries grain from its first pass.
+      final noise = grainEnabled
+          ? _grainNoise(x ~/ 2, y ~/ 2, filter.index + 1) * p.grain * 0.5 * grainScale
+          : 0.0;
       r += noise;
       g += noise;
       b += noise;
@@ -693,9 +702,11 @@ img.Image _processBase(
   bool nd = false,
   bool beauty = false,
   bool starburst = false,
+  double grainScale = 1.0,
+  bool grainEnabled = true,
 }) {
   var working = fisheye ? warpFisheye(decoded) : decoded;
-  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust);
+  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, grainScale: grainScale, grainEnabled: grainEnabled);
   return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
 }
 
@@ -748,16 +759,18 @@ Uint8List processPhotoBytes(
   bool nd = false,
   bool beauty = false,
   bool starburst = false,
+  double grainScale = 1.0,
+  bool grainEnabled = true,
 }) {
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {
     throw ArgumentError('Could not decode photo');
   }
-  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
+  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
   if (doubleExposureBytes != null) {
     final second = img.decodeImage(doubleExposureBytes);
     if (second != null) {
-      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
+      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
       processed = blendImages(processed, secondBase);
     }
   }
