@@ -761,12 +761,39 @@ Uint8List processPhotoBytes(
   bool starburst = false,
   double grainScale = 1.0,
   bool grainEnabled = true,
+  double? cropAspect,
 }) {
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {
     throw ArgumentError('Could not decode photo');
   }
-  var processed = _processBase(decoded, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
+  // Centre-crop in memory before the colour pass: cropping here
+  // keeps capture to a single decode/encode cycle. The old path
+  // cropped to JPEG first (quality 95) and then processed and
+  // re-encoded (quality 92), so every capture paid two lossy
+  // generations before it was saved.
+  var source = decoded;
+  if (cropAspect != null) {
+    final imageAspect = decoded.width / decoded.height;
+    if ((imageAspect - cropAspect).abs() >= 0.01) {
+      int cropW, cropH, x, y;
+      if (imageAspect > cropAspect) {
+        cropH = decoded.height;
+        cropW = (decoded.height * cropAspect).round();
+        x = (decoded.width - cropW) ~/ 2;
+        y = 0;
+      } else {
+        cropW = decoded.width;
+        cropH = (decoded.width / cropAspect).round();
+        x = 0;
+        y = (decoded.height - cropH) ~/ 2;
+      }
+      if (cropW >= 10 && cropH >= 10) {
+        source = img.copyCrop(decoded, x: x, y: y, width: cropW, height: cropH);
+      }
+    }
+  }
+  var processed = _processBase(source, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
   if (doubleExposureBytes != null) {
     final second = img.decodeImage(doubleExposureBytes);
     if (second != null) {
@@ -775,9 +802,9 @@ Uint8List processPhotoBytes(
     }
   }
   if (lutIntensity < 1.0) {
-    final original = (decoded.width == processed.width && decoded.height == processed.height)
-        ? decoded
-        : img.copyResize(decoded, width: processed.width, height: processed.height);
+    final original = (source.width == processed.width && source.height == processed.height)
+        ? source
+        : img.copyResize(source, width: processed.width, height: processed.height);
     final blended = img.Image(width: processed.width, height: processed.height, numChannels: 4);
     for (var y = 0; y < processed.height; y++) {
       for (var x = 0; x < processed.width; x++) {
@@ -792,7 +819,7 @@ Uint8List processPhotoBytes(
   if (dateStamp && dateText != null && dateText.isNotEmpty) {
     _drawStamp(processed, dateText);
   }
-  return Uint8List.fromList(img.encodeJpg(processed, quality: 92));
+  return Uint8List.fromList(img.encodeJpg(processed, quality: 95));
 }
 
 Uint8List makeCollage(List<Uint8List> photos) {

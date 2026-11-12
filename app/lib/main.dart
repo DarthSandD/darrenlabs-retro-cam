@@ -564,6 +564,7 @@ Uint8List _captureIsolateJob(Map<String, Object> job) {
     exposureAdjust: job['exposure'] as double,
     saturationAdjust: job['saturation'] as double,
     lutIntensity: job['lut'] as double,
+    cropAspect: job['aspect'] as double?,
   );
 }
 
@@ -965,25 +966,41 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<void> _startCamera(int index) async {
     final old = _controller;
     await old?.dispose();
-    // Medium, no audio for preview: high + audio is the most demanding
-    // CameraX combination, and on Darren's phone the high preview texture
-    // stayed black even though initialize reported success. Video in this
-    // build is therefore silent, but visible, which is better than black.
-    final controller = CameraController(_cameras[index], ResolutionPreset.medium, enableAudio: false);
-    try {
-      await controller.initialize();
-      await controller.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
-    } catch (e) {
+    // Clarity ladder, v41: v40 shot at ResolutionPreset.medium
+    // (about 720p), so a saved photo could never match the S23
+    // native camera. veryHigh is about 2160p on this phone and
+    // the isolate still processes it in about 2.5s (benchmarked
+    // locally at 3840x2160), while max would hand the per-pixel
+    // Dart pipeline a 50MP+ frame. Try veryHigh first, fall back
+    // to high, then medium if initialize fails. Audio stays off:
+    // in v30 the high preset plus audio left the preview black
+    // even though initialize reported success, and a successful
+    // initialize still cannot prove the preview is visible, so a
+    // black preview on the phone is still the signal to report.
+    CameraController? controller;
+    Object? lastError;
+    for (final preset in const [ResolutionPreset.veryHigh, ResolutionPreset.high, ResolutionPreset.medium]) {
+      final attempt = CameraController(_cameras[index], preset, enableAudio: false);
+      try {
+        await attempt.initialize();
+        await attempt.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
+        controller = attempt;
+        break;
+      } catch (e) {
+        lastError = e;
+        await attempt.dispose();
+      }
+    }
+    if (controller == null) {
       // Clear the state controller too: _startCamera already disposed
       // the old controller above, but _controller still pointed at
       // it, and a disposed controller still reports isInitialized,
       // so the build branch rendered a black, stuck preview until
       // Restart. Nulling it shows the error UI instead.
-      await controller.dispose();
       if (mounted) {
         setState(() {
           _controller = null;
-          _error = 'Camera failed to start: $e';
+          _error = 'Camera failed to start: $lastError';
         });
       }
       return;
@@ -996,7 +1013,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     } catch (_) {
       // Some drivers do not report a range; keep the 1x to 4x default.
     }
-    if (!mounted) return;
+    if (!mounted) {
+      // The page went away while the camera was starting: drop
+      // the live controller instead of leaking it. _controller
+      // never points at it, so dispose() below cannot reach it.
+      await controller.dispose();
+      return;
+    }
     setState(() {
       _controller = controller;
       _cameraIndex = index;
@@ -1240,14 +1263,15 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       if (!mounted) return;
       final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
       final captureAspects = [..._aspects, (screenAspectCap, 'FULL')];
-      final cropped = cropToAspectBytes(bytes, captureAspects[_aspectIndex].$1);
+      // The aspect is cropped inside the isolate job now, in
+      // memory, so capture pays one JPEG encode instead of two.
       // Capture saves straight away now: no Darkroom in between.
       // The photo is processed with the current viewfinder filter
       // and settings, saved to the Album and to phone Photos, and
       // the viewfinder stays open. Editing moved to the Album
       // viewer, where the Edit button opens Darkroom for a saved
       // photo instead.
-      await _saveCapturedPhoto(cropped);
+      await _saveCapturedPhoto(bytes, aspect: captureAspects[_aspectIndex].$1);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Capture failed: $e')));
@@ -1257,11 +1281,21 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
-  Future<void> _saveCapturedPhoto(Uint8List bytes) async {
+  Future<void> _saveCapturedPhoto(Uint8List bytes, {double? aspect}) async {
     try {
+      final job = <String, Object>{
+        'bytes': bytes,
+        'filter': _filter.index,
+        'temp': _temp,
+        'tint': _tint,
+        'exposure': _exposure,
+        'saturation': _saturationAdjust,
+        'lut': _lutIntensity,
+      };
+      if (aspect != null) job['aspect'] = aspect;
       final processed = await compute(
         _captureIsolateJob,
-        {'bytes': bytes, 'filter': _filter.index, 'temp': _temp, 'tint': _tint, 'exposure': _exposure, 'saturation': _saturationAdjust, 'lut': _lutIntensity},
+        job,
       );
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
@@ -2633,6 +2667,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Capture now tries the highest practical resolution first, with one JPEG encode instead of two, so saved photos stay much clearer on the S23 Ultra.')),
           ListTile(title: Text('v40 - End-user release candidate'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, a named lens picker, and version 40 so it installs over v39.')),
           ListTile(title: Text('Privacy'), subtitle: Text('Camellia works fully on your device. No account, no analytics, no photos leave your phone, and audio is never recorded.')),
           ListTile(title: Text('v3 - Derived from the full IPA inventory'), subtitle: Text('39 filters, Collage, and this changelog screen. No assets or code were taken from the IPA.')),
