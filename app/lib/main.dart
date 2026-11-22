@@ -555,6 +555,8 @@ Uint8List _thumbIsolateJob(Map<String, Object> job) {
 // Capture processing on an isolate, with the viewfinder filter and
 // settings only: no date stamp, no effects. Must be top-level, not a
 // closure, because compute only accepts top-level or static functions.
+// v42: HDR look and sharpening are on for capture, GCam / Samsung /
+// Apple target. Darkroom keeps its own job below, unchanged.
 Uint8List _captureIsolateJob(Map<String, Object> job) {
   return processPhotoBytes(
     job['bytes'] as Uint8List,
@@ -565,8 +567,14 @@ Uint8List _captureIsolateJob(Map<String, Object> job) {
     saturationAdjust: job['saturation'] as double,
     lutIntensity: job['lut'] as double,
     cropAspect: job['aspect'] as double?,
+    hdrLook: true,
+    sharpen: true,
   );
 }
+
+// HDR bracket merge on an isolate. compute takes one argument, so
+// the bracket list travels as the job itself.
+Uint8List hdrFusionIsolateJob(List<Uint8List> bracketBytes) => mergeHdrBracketBytes(bracketBytes);
 
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
 // never blocks the UI thread on a full phone photo decode and resize.
@@ -825,7 +833,7 @@ class ViewfinderPage extends StatefulWidget {
   State<ViewfinderPage> createState() => _ViewfinderPageState();
 }
 
-class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStateMixin {
+class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStateMixin, WidgetsBindingObserver {
   late RetroFilter _filter = widget.filter;
   bool _videoMode = false;
   bool _recording = false;
@@ -875,14 +883,41 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _busy = false;
   String? _error;
   bool _permissionPermanentlyDenied = false;
+  // v42 HDR, GCam / Samsung / Apple target: bracketed capture on by
+  // default, single-frame HDR look and sharpening always on for
+  // capture. Exposure range is read from the controller after
+  // start; 0,0 means bracketing is unavailable, fall back to one shot.
+  bool _hdrEnabled = true;
+  double _minExposureOffset = 0;
+  double _maxExposureOffset = 0;
+  DateTime _lastZoomAt = DateTime.fromMillisecondsSinceEpoch(0);
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 400));
     _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
-    _loadThumbs();
+    // v42 smoothness: thumbs used to start in initState at the same
+    // moment as the camera, competing for isolates while the preview
+    // was trying to come up. Defer them past the first frame.
+    WidgetsBinding.instance.addPostFrameCallback((_) async {
+      await Future<void>.delayed(const Duration(milliseconds: 500));
+      if (mounted) _loadThumbs();
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    // v42 smoothness: 120 Hz was only requested once at startup.
+    // Re-apply it when the app comes back, or some phones drop
+    // back to 60 Hz after resume and the preview feels laggy.
+    if (state == AppLifecycleState.resumed) {
+      try {
+        FlutterDisplayMode.setHighRefreshRate();
+      } catch (_) {}
+    }
   }
 
   // Batched rebuilds, same reason as the picker: 39 per-thumb setStates
@@ -966,20 +1001,21 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<void> _startCamera(int index) async {
     final old = _controller;
     await old?.dispose();
-    // Clarity ladder, v41: v40 shot at ResolutionPreset.medium
-    // (about 720p), so a saved photo could never match the S23
-    // native camera. veryHigh is about 2160p on this phone and
-    // the isolate still processes it in about 2.5s (benchmarked
-    // locally at 3840x2160), while max would hand the per-pixel
-    // Dart pipeline a 50MP+ frame. Try veryHigh first, fall back
-    // to high, then medium if initialize fails. Audio stays off:
+    // Clarity ladder, v42, correcting v41: the plugin docs say
+    // veryHigh is about 1080p, ultraHigh is about 2160p, and max
+    // is the highest available. v41 stopped at veryHigh, so it
+    // never reached 2160p, which is a large part of why Darren
+    // still saw it as not HD next to stock. Try max first, then
+    // ultraHigh, veryHigh, high, medium. A max frame can be
+    // 50MP+, so processPhotoBytes caps the longest edge to
+    // 4000px in memory before the colour pass. Audio stays off:
     // in v30 the high preset plus audio left the preview black
     // even though initialize reported success, and a successful
     // initialize still cannot prove the preview is visible, so a
     // black preview on the phone is still the signal to report.
     CameraController? controller;
     Object? lastError;
-    for (final preset in const [ResolutionPreset.veryHigh, ResolutionPreset.high, ResolutionPreset.medium]) {
+    for (final preset in const [ResolutionPreset.max, ResolutionPreset.ultraHigh, ResolutionPreset.veryHigh, ResolutionPreset.high, ResolutionPreset.medium]) {
       final attempt = CameraController(_cameras[index], preset, enableAudio: false);
       try {
         await attempt.initialize();
@@ -1013,6 +1049,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     } catch (_) {
       // Some drivers do not report a range; keep the 1x to 4x default.
     }
+    var minEv = 0.0;
+    var maxEv = 0.0;
+    try {
+      minEv = await controller.getMinExposureOffset();
+      maxEv = await controller.getMaxExposureOffset();
+    } catch (_) {
+      // No exposure range: bracketing stays off, single shot only.
+    }
     if (!mounted) {
       // The page went away while the camera was starting: drop
       // the live controller instead of leaking it. _controller
@@ -1027,11 +1071,14 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       _zoomBase = 1.0;
       _minZoom = minZoom;
       _maxZoom = maxZoom > minZoom ? maxZoom : 4.0;
+      _minExposureOffset = minEv;
+      _maxExposureOffset = maxEv;
     });
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _menuController.dispose();
     _shutterController.dispose();
     _controller?.dispose();
@@ -1248,6 +1295,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
     final controller = _controller;
     if (controller == null || !controller.value.isInitialized || _busy) return;
+    // Read MediaQuery before any await, so no BuildContext is used
+    // across an async gap.
+    final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
+    // v42 shutter feedback: press the shutter scale at once, so the
+    // tap feels instant even though processing still takes seconds.
+    _springShutter(0.85, buttonSpring);
     setState(() => _busy = true);
     try {
       if (_timerSeconds > 0) {
@@ -1258,10 +1311,6 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         }
         if (mounted) setState(() => _countdown = 0);
       }
-      final shot = await controller.takePicture();
-      final bytes = await shot.readAsBytes();
-      if (!mounted) return;
-      final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
       final captureAspects = [..._aspects, (screenAspectCap, 'FULL')];
       // The aspect is cropped inside the isolate job now, in
       // memory, so capture pays one JPEG encode instead of two.
@@ -1271,13 +1320,53 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       // the viewfinder stays open. Editing moved to the Album
       // viewer, where the Edit button opens Darkroom for a saved
       // photo instead.
+      Uint8List bytes;
+      if (_hdrEnabled && _maxExposureOffset > _minExposureOffset) {
+        bytes = await _captureHdrBracket(controller);
+      } else {
+        final shot = await controller.takePicture();
+        bytes = await shot.readAsBytes();
+      }
+      if (!mounted) return;
       await _saveCapturedPhoto(bytes, aspect: captureAspects[_aspectIndex].$1);
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Capture failed: $e')));
       }
     } finally {
+      _springShutter(1.0, buttonSpring);
       if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  // v42 bracketed HDR, GCam-style: 3 shots at -1.5, 0, +1.5 EV,
+  // clamped to the phone range, merged by exposure fusion on an
+  // isolate. A short settle delay lets auto-exposure land between
+  // shots. Any failure falls back to the middle frame, so HDR can
+  // never lose a shot. Known limit: no alignment, so hand shake
+  // between frames can ghost moving subjects.
+  Future<Uint8List> _captureHdrBracket(CameraController controller) async {
+    final offsets = [-1.5, 0.0, 1.5].map((e) => e.clamp(_minExposureOffset, _maxExposureOffset)).toList();
+    final frames = <Uint8List>[];
+    try {
+      for (final offset in offsets) {
+        try {
+          await controller.setExposureOffset(offset);
+        } catch (_) {}
+        await Future<void>.delayed(const Duration(milliseconds: 120));
+        final shot = await controller.takePicture();
+        frames.add(await shot.readAsBytes());
+      }
+    } finally {
+      try {
+        await controller.setExposureOffset(0);
+      } catch (_) {}
+    }
+    if (frames.length < 2) return frames.isNotEmpty ? frames.first : (await controller.takePicture()).readAsBytes();
+    try {
+      return await compute(hdrFusionIsolateJob, frames);
+    } catch (_) {
+      return frames[frames.length ~/ 2];
     }
   }
 
@@ -1409,7 +1498,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                           child: ClipRRect(
                             borderRadius: BorderRadius.circular(20),
                             child: BackdropFilter(
-                              filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
+                              filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
                               child: Container(
                                 padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
                                 decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white38), borderRadius: BorderRadius.circular(20)),
@@ -1441,14 +1530,25 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                       child: GestureDetector(
                         onDoubleTap: () => setState(() => _grid = !_grid),
                         onScaleStart: (_) => _zoomBase = _zoomLevel,
-                        onScaleUpdate: (d) async {
+                        onScaleUpdate: (d) {
+                          // v42 smoothness: the old handler awaited
+                          // setZoomLevel on every pointer move, so the
+                          // gesture serialised behind the camera driver.
+                          // Fire and forget, and rebuild the zoom label
+                          // at most every 50ms.
                           final controller = _controller;
                           if (controller == null || !controller.value.isInitialized) return;
                           final next = (_zoomBase * d.scale).clamp(_minZoom, _maxZoom);
                           try {
-                            await controller.setZoomLevel(next);
+                            controller.setZoomLevel(next);
                           } catch (_) {}
-                          if (mounted) setState(() => _zoomLevel = next);
+                          final now = DateTime.now();
+                          if (now.difference(_lastZoomAt).inMilliseconds >= 50 || (next - _zoomLevel).abs() > 0.5) {
+                            _lastZoomAt = now;
+                            if (mounted) setState(() => _zoomLevel = next);
+                          } else {
+                            _zoomLevel = next;
+                          }
                         },
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(24),
@@ -2120,12 +2220,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             ),
                             const SizedBox(height: 48),
                             Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
+                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
                               children: [
                                 _menuItem('NIGHT MODE', Icons.nightlight_round, () => setState(() {
                                   _nightMode = !_nightMode;
                                   _exposure = _nightMode ? 0.3 : 0;
                                 }), active: _nightMode, width: 140),
+                                _menuItem('HDR', Icons.hdr_on, () => setState(() => _hdrEnabled = !_hdrEnabled), active: _hdrEnabled, width: 140),
                               ],
                             ),
                           ],
@@ -2667,6 +2768,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v42 - HDR and smoother camera'), subtitle: Text('3-frame HDR capture, HDR look and sharpening for clearer photos, plus a smoother viewfinder: faster thumbs, calmer zoom, and 120 Hz kept after resume.')),
           ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Capture now tries the highest practical resolution first, with one JPEG encode instead of two, so saved photos stay much clearer on the S23 Ultra.')),
           ListTile(title: Text('v40 - End-user release candidate'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, a named lens picker, and version 40 so it installs over v39.')),
           ListTile(title: Text('Privacy'), subtitle: Text('Camellia works fully on your device. No account, no analytics, no photos leave your phone, and audio is never recorded.')),

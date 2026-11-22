@@ -740,6 +740,119 @@ Uint8List cropToAspectBytes(Uint8List bytes, double aspect) {
   }
 }
 
+/// GCam-style detail pass, v42: unsharp mask. A 3x3 box blur is the
+/// soft version, the difference is the detail, and a fraction of it
+/// is added back. On a flat area neighbours are equal, so nothing
+/// changes; on an edge it lifts contrast. Amount 0.35 is the v42
+/// capture default: visible at full zoom, not crunchy.
+img.Image sharpenImage(img.Image src, {double amount = 0.35}) {
+  if (src.width < 3 || src.height < 3 || amount <= 0) return src;
+  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
+  for (var y = 0; y < src.height; y++) {
+    for (var x = 0; x < src.width; x++) {
+      var sr = 0.0, sg = 0.0, sb = 0.0, n = 0.0;
+      for (var dy = -1; dy <= 1; dy++) {
+        for (var dx = -1; dx <= 1; dx++) {
+          final nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= src.width || ny >= src.height) continue;
+          final px = src.getPixel(nx, ny);
+          sr += px.r.toDouble();
+          sg += px.g.toDouble();
+          sb += px.b.toDouble();
+          n++;
+        }
+      }
+      final orig = src.getPixel(x, y);
+      out.setPixelRgba(
+        x,
+        y,
+        _clamp255(orig.r + (orig.r - sr / n) * amount),
+        _clamp255(orig.g + (orig.g - sg / n) * amount),
+        _clamp255(orig.b + (orig.b - sb / n) * amount),
+        255,
+      );
+    }
+  }
+  return out;
+}
+
+/// Single-frame HDR look, v42: lift shadows, tame highlights.
+/// Dark pixels get a lift toward mid grey, bright pixels get a
+/// small pull down. It cannot recover clipped detail the sensor
+/// never recorded, that is what the 3-frame bracket is for, but it
+/// gives the HDR feel on a single frame with no extra capture time.
+img.Image hdrToneMap(img.Image src, {double strength = 1.0}) {
+  if (strength <= 0) return src;
+  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
+  for (var y = 0; y < src.height; y++) {
+    for (var x = 0; x < src.width; x++) {
+      final px = src.getPixel(x, y);
+      double lift(double v) {
+        if (v < 128) return v + (128 - v) * 0.18 * strength;
+        if (v > 200) return v - (v - 200) * 0.12 * strength;
+        return v;
+      }
+
+      out.setPixelRgba(x, y, _clamp255(lift(px.r.toDouble())), _clamp255(lift(px.g.toDouble())), _clamp255(lift(px.b.toDouble())), 255);
+    }
+  }
+  return out;
+}
+
+/// Exposure fusion for bracketed HDR, v42. Frames must already be
+/// the same size; the caller resizes to the smallest frame first.
+/// Per pixel, each frame is weighted by how well exposed it is
+/// (a Gaussian around mid grey) times its saturation, so shadows
+/// come mostly from the bright frame and highlights mostly from
+/// the dark frame. No alignment is done here: the bracket is shot
+/// as fast as the camera allows, and hand shake between frames is
+/// the known limit, stated in SPEC.
+img.Image mergeHdrFrames(List<img.Image> frames) {
+  if (frames.isEmpty) throw ArgumentError('Need at least one frame');
+  if (frames.length == 1) return frames.first;
+  final w = frames.map((f) => f.width).reduce((a, b) => a < b ? a : b);
+  final h = frames.map((f) => f.height).reduce((a, b) => a < b ? a : b);
+  final resized = frames.map((f) => (f.width == w && f.height == h) ? f : img.copyResize(f, width: w, height: h)).toList();
+  final out = img.Image(width: w, height: h, numChannels: 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
+      for (final f in resized) {
+        final px = f.getPixel(x, y);
+        final lum = (0.299 * px.r + 0.587 * px.g + 0.114 * px.b) / 255.0;
+        final exposed = math.exp(-math.pow(lum - 0.5, 2) / (2 * 0.2 * 0.2));
+        final sat = (math.max(px.r, math.max(px.g, px.b)) - math.min(px.r, math.min(px.g, px.b))) / 255.0;
+        final weight = exposed * (0.5 + sat);
+        sr += px.r * weight;
+        sg += px.g * weight;
+        sb += px.b * weight;
+        sw += weight;
+      }
+      if (sw <= 0) {
+        final px = resized[resized.length ~/ 2].getPixel(x, y);
+        out.setPixelRgba(x, y, px.r, px.g, px.b, 255);
+      } else {
+        out.setPixelRgba(x, y, _clamp255(sr / sw), _clamp255(sg / sw), _clamp255(sb / sw), 255);
+      }
+    }
+  }
+  return out;
+}
+
+/// Decode bracket JPEGs, merge them, re-encode. Returns the middle
+/// frame unchanged when only one frame decodes, so a failed bracket
+/// never loses the shot.
+Uint8List mergeHdrBracketBytes(List<Uint8List> bracketBytes) {
+  final frames = <img.Image>[];
+  for (final b in bracketBytes) {
+    final decoded = img.decodeImage(b);
+    if (decoded != null) frames.add(decoded);
+  }
+  if (frames.isEmpty) throw ArgumentError('Could not decode HDR bracket');
+  if (frames.length == 1) return bracketBytes.first;
+  return Uint8List.fromList(img.encodeJpg(mergeHdrFrames(frames), quality: 95));
+}
+
 Uint8List processPhotoBytes(
   Uint8List bytes,
   RetroFilter filter, {
@@ -762,38 +875,50 @@ Uint8List processPhotoBytes(
   double grainScale = 1.0,
   bool grainEnabled = true,
   double? cropAspect,
+  bool hdrLook = false,
+  bool sharpen = false,
+  double sharpenAmount = 0.35,
 }) {
   final decoded = img.decodeImage(bytes);
   if (decoded == null) {
     throw ArgumentError('Could not decode photo');
   }
+  // Bound max-preset captures: a 50MP frame would hand the per-pixel
+  // pipeline tens of millions of pixels. Cap the longest edge to
+  // 4000px in memory, same bound as capImageBytes, before colour.
+  var decodedCapped = decoded;
+  if (decoded.width > 4000 || decoded.height > 4000) {
+    decodedCapped = decoded.width >= decoded.height ? img.copyResize(decoded, width: 4000) : img.copyResize(decoded, height: 4000);
+  }
+  final decodedFinal = decodedCapped;
   // Centre-crop in memory before the colour pass: cropping here
   // keeps capture to a single decode/encode cycle. The old path
   // cropped to JPEG first (quality 95) and then processed and
   // re-encoded (quality 92), so every capture paid two lossy
   // generations before it was saved.
-  var source = decoded;
+  var source = decodedFinal;
   if (cropAspect != null) {
-    final imageAspect = decoded.width / decoded.height;
+    final imageAspect = decodedFinal.width / decodedFinal.height;
     if ((imageAspect - cropAspect).abs() >= 0.01) {
       int cropW, cropH, x, y;
       if (imageAspect > cropAspect) {
-        cropH = decoded.height;
-        cropW = (decoded.height * cropAspect).round();
-        x = (decoded.width - cropW) ~/ 2;
+        cropH = decodedFinal.height;
+        cropW = (decodedFinal.height * cropAspect).round();
+        x = (decodedFinal.width - cropW) ~/ 2;
         y = 0;
       } else {
-        cropW = decoded.width;
-        cropH = (decoded.width / cropAspect).round();
+        cropW = decodedFinal.width;
+        cropH = (decodedFinal.width / cropAspect).round();
         x = 0;
-        y = (decoded.height - cropH) ~/ 2;
+        y = (decodedFinal.height - cropH) ~/ 2;
       }
       if (cropW >= 10 && cropH >= 10) {
-        source = img.copyCrop(decoded, x: x, y: y, width: cropW, height: cropH);
+        source = img.copyCrop(decodedFinal, x: x, y: y, width: cropW, height: cropH);
       }
     }
   }
   var processed = _processBase(source, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
+  if (hdrLook) processed = hdrToneMap(processed);
   if (doubleExposureBytes != null) {
     final second = img.decodeImage(doubleExposureBytes);
     if (second != null) {
@@ -815,6 +940,7 @@ Uint8List processPhotoBytes(
     }
     processed = blended;
   }
+  if (sharpen) processed = sharpenImage(processed, amount: sharpenAmount);
   processed = _applyFrame(processed, filter);
   if (dateStamp && dateText != null && dateText.isNotEmpty) {
     _drawStamp(processed, dateText);
