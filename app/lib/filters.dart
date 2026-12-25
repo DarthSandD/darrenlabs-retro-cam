@@ -853,6 +853,20 @@ Uint8List mergeHdrBracketBytes(List<Uint8List> bracketBytes) {
   return Uint8List.fromList(img.encodeJpg(mergeHdrFrames(frames), quality: 95));
 }
 
+/// HDR look plus sharpening on already-processed bytes, v43. This is
+/// the Dart fallback for the native Kotlin enhance pass in
+/// MainActivity.kt: same tone curve, same unsharp amount, so a
+/// photo looks the same whichever engine ran. Capture tries native
+/// first because Kotlin pixel loops on a background thread are far
+/// faster than Dart per-pixel loops, and falls back here when the
+/// native channel is unavailable.
+Uint8List enhancePhotoBytes(Uint8List bytes, {double amount = 0.35, double strength = 1.0}) {
+  final decoded = img.decodeImage(bytes);
+  if (decoded == null) throw ArgumentError('Could not decode photo to enhance');
+  final enhanced = sharpenImage(hdrToneMap(decoded, strength: strength), amount: amount);
+  return Uint8List.fromList(img.encodeJpg(enhanced, quality: 95));
+}
+
 Uint8List processPhotoBytes(
   Uint8List bytes,
   RetroFilter filter, {

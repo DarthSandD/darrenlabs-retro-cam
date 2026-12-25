@@ -24,6 +24,11 @@ import 'spring.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
+  // v43 smoothness: cap the image cache so 39 thumbs plus Album
+  // grids cannot grow memory until the system starts killing and
+  // restarting work, which reads as stutter. 100 MB is plenty for
+  // thumbs and viewer previews at phone size.
+  PaintingBinding.instance.imageCache.maximumSizeBytes = 100 * 1024 * 1024;
   SystemChrome.setPreferredOrientations([DeviceOrientation.portraitUp, DeviceOrientation.portraitDown]);
   // Ask Android for the highest display mode (e.g. 120 Hz) when the device
   // supports it. Without this, some phones keep Flutter apps at 60 Hz.
@@ -567,14 +572,40 @@ Uint8List _captureIsolateJob(Map<String, Object> job) {
     saturationAdjust: job['saturation'] as double,
     lutIntensity: job['lut'] as double,
     cropAspect: job['aspect'] as double?,
-    hdrLook: true,
-    sharpen: true,
+    // v43: HDR look and sharpening moved out of this Dart isolate
+    // into the native Kotlin enhance pass, with enhancePhotoBytes
+    // as the Dart fallback. Same math either way, native is faster.
+    hdrLook: false,
+    sharpen: false,
   );
 }
 
 // HDR bracket merge on an isolate. compute takes one argument, so
 // the bracket list travels as the job itself.
 Uint8List hdrFusionIsolateJob(List<Uint8List> bracketBytes) => mergeHdrBracketBytes(bracketBytes);
+
+// Dart fallback for the native enhance pass, on an isolate.
+Uint8List enhanceIsolateJob(Uint8List bytes) => enhancePhotoBytes(bytes);
+
+/// Native camera engine channel, v43 step 1. Kotlin in
+/// MainActivity.kt runs the HDR tone map plus unsharp mask on a
+/// background thread and reports real Camera2 capabilities.
+/// Returns null on any failure so capture falls back to Dart and
+/// a native problem can never lose a shot.
+const MethodChannel _nativeChannel = MethodChannel('com.darrenlabs.retrocam/native');
+
+Future<Uint8List?> _nativeEnhance(Uint8List bytes) async {
+  try {
+    final result = await _nativeChannel.invokeMethod<Uint8List>('enhancePhoto', <String, Object>{
+      'bytes': bytes,
+      'amount': 0.35,
+      'strength': 1.0,
+    });
+    return result;
+  } catch (_) {
+    return null;
+  }
+}
 
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
 // never blocks the UI thread on a full phone photo decode and resize.
@@ -1382,10 +1413,15 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         'lut': _lutIntensity,
       };
       if (aspect != null) job['aspect'] = aspect;
-      final processed = await compute(
+      final colourProcessed = await compute(
         _captureIsolateJob,
         job,
       );
+      // v43 native enhance first, Dart fallback second. Either way
+      // the saved photo gets the same HDR look and sharpening v42
+      // shipped, native just does it faster and off the UI thread.
+      final processed = await _nativeEnhance(colourProcessed) ??
+          await compute(enhanceIsolateJob, colourProcessed);
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
       await File('${dir.path}/$name').writeAsBytes(processed);
@@ -2093,7 +2129,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             ),
                             SizedBox(
                               height: 104,
-                              child: ListView(
+                              // v43 smoothness: isolate the strip layer
+                              // so scrolling it does not repaint the
+                              // viewfinder, and viewfinder rebuilds do
+                              // not repaint the strip.
+                              child: RepaintBoundary(
+                                child: ListView(
                                 controller: _stripController,
                                 physics: const BouncingScrollPhysics(),
                                 scrollCacheExtent: ScrollCacheExtent.pixels(600),
@@ -2105,6 +2146,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                     child: _cameraCard(filter: f, selected: f == _filter, thumb: _thumbs[f], onTap: () => _selectFilter(f)),
                                   );
                                 }).toList(),
+                                ),
                               ),
                             ),
                           ],
@@ -2143,7 +2185,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                     child: ClipRRect(
                     borderRadius: BorderRadius.circular(36),
                     child: BackdropFilter(
-                      filter: ui.ImageFilter.blur(sigmaX: 45, sigmaY: 45),
+                      // v43 smoothness: sigma 45 over the live texture
+                      // was the most expensive blur in the app. 20
+                      // keeps the frosted look at a fraction of the
+                      // GPU cost while the menu animates.
+                      filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
                       child: Container(
                         decoration: BoxDecoration(
                           gradient: LinearGradient(colors: [Color(0xFFF2F2F7).withValues(alpha: 0.12), Colors.black.withValues(alpha: 0.15)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
@@ -2768,6 +2814,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v43 - Native engine, smoother still'), subtitle: Text('HDR look and sharpening now run in native Kotlin for faster saves, with lighter menu blur, an isolated filter strip, and a capped image cache for a smoother viewfinder.')),
           ListTile(title: Text('v42 - HDR and smoother camera'), subtitle: Text('3-frame HDR capture, HDR look and sharpening for clearer photos, plus a smoother viewfinder: faster thumbs, calmer zoom, and 120 Hz kept after resume.')),
           ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Capture now tries the highest practical resolution first, with one JPEG encode instead of two, so saved photos stay much clearer on the S23 Ultra.')),
           ListTile(title: Text('v40 - End-user release candidate'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, a named lens picker, and version 40 so it installs over v39.')),

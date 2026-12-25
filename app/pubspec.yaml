@@ -1,7 +1,7 @@
 name: retrocam
 description: "Darren Labs Camellia - an original vintage camera for Android. Own code, own filters, no copied brand, assets, or proprietary code."
 publish_to: 'none'
-version: 1.0.0+42
+version: 1.0.0+43
 
 environment:
   sdk: ^3.13.5

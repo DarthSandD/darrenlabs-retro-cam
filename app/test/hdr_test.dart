@@ -71,6 +71,15 @@ void main() {
     expect(decoded!.width, 8);
   });
 
+  test('enhancePhotoBytes fallback lifts shadows and stays decodable', () {
+    final bytes = img.encodeJpg(solid(8, 8, 40, 40, 40));
+    final out = enhancePhotoBytes(bytes);
+    final decoded = img.decodeImage(out);
+    expect(decoded, isNotNull);
+    expect(decoded!.width, 8);
+    expect(decoded.getPixel(4, 4).r, greaterThan(40));
+  });
+
   test('processPhotoBytes caps a very large frame to 4000px', () {
     final big = solid(5000, 3000, 120, 100, 80);
     final bytes = img.encodeJpg(big, quality: 80);
