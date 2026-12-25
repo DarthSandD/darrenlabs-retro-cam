@@ -1420,7 +1420,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       // v43 native enhance first, Dart fallback second. Either way
       // the saved photo gets the same HDR look and sharpening v42
       // shipped, native just does it faster and off the UI thread.
-      final processed = await _nativeEnhance(colourProcessed) ??
+      final Uint8List processed = (await _nativeEnhance(colourProcessed)) ??
           await compute(enhanceIsolateJob, colourProcessed);
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
