@@ -799,26 +799,81 @@ img.Image hdrToneMap(img.Image src, {double strength = 1.0}) {
   return out;
 }
 
-/// Exposure fusion for bracketed HDR, v42. Frames must already be
-/// the same size; the caller resizes to the smallest frame first.
-/// Per pixel, each frame is weighted by how well exposed it is
-/// (a Gaussian around mid grey) times its saturation, so shadows
+/// Estimate how far [frame] is shifted from [reference], v44.
+/// Hand shake between bracket frames used to ghost edges because
+/// v42 merged unaligned. This searches integer shifts on a
+/// luminance grid sampled every 4px, up to 24px each way, and
+/// returns the shift that best matches the reference. Exposure
+/// differs between bracket frames, so matching uses luminance
+/// differences normalised per frame pair by their mean offset:
+/// a constant brightness change does not move the best shift.
+(int, int) estimateFrameShift(img.Image reference, img.Image frame) {
+  const step = 4;
+  const maxShift = 24;
+  final w = math.min(reference.width, frame.width);
+  final h = math.min(reference.height, frame.height);
+  if (w < 32 || h < 32) return (0, 0);
+  double lum(img.Image image, int x, int y) {
+    final px = image.getPixel(x, y);
+    return 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+  }
+
+  var bestDx = 0;
+  var bestDy = 0;
+  var bestScore = double.infinity;
+  for (var dy = -maxShift; dy <= maxShift; dy += step) {
+    for (var dx = -maxShift; dx <= maxShift; dx += step) {
+      var sum = 0.0;
+      var sumSq = 0.0;
+      var n = 0;
+      for (var y = maxShift; y < h - maxShift; y += step * 2) {
+        for (var x = maxShift; x < w - maxShift; x += step * 2) {
+          final diff = lum(frame, x + dx, y + dy) - lum(reference, x, y);
+          sum += diff;
+          sumSq += diff * diff;
+          n++;
+        }
+      }
+      if (n == 0) continue;
+      // Variance of the difference: exposure offset shifts the
+      // mean, misalignment raises the variance.
+      final score = sumSq / n - (sum / n) * (sum / n);
+      if (score < bestScore) {
+        bestScore = score;
+        bestDx = dx;
+        bestDy = dy;
+      }
+    }
+  }
+  return (bestDx, bestDy);
+}
+
+/// Exposure fusion for bracketed HDR, v42, aligned in v44. Per
+/// pixel, each frame is weighted by how well exposed it is (a
+/// Gaussian around mid grey) times its saturation, so shadows
 /// come mostly from the bright frame and highlights mostly from
-/// the dark frame. No alignment is done here: the bracket is shot
-/// as fast as the camera allows, and hand shake between frames is
-/// the known limit, stated in SPEC.
+/// the dark frame. Each frame is first aligned to the middle
+/// frame by estimateFrameShift, so hand shake no longer ghosts
+/// static edges. Moving subjects can still ghost, that needs
+/// deghosting, a later step.
 img.Image mergeHdrFrames(List<img.Image> frames) {
   if (frames.isEmpty) throw ArgumentError('Need at least one frame');
   if (frames.length == 1) return frames.first;
   final w = frames.map((f) => f.width).reduce((a, b) => a < b ? a : b);
   final h = frames.map((f) => f.height).reduce((a, b) => a < b ? a : b);
   final resized = frames.map((f) => (f.width == w && f.height == h) ? f : img.copyResize(f, width: w, height: h)).toList();
+  final reference = resized[resized.length ~/ 2];
+  final shifts = resized.map((f) => identical(f, reference) ? (0, 0) : estimateFrameShift(reference, f)).toList();
   final out = img.Image(width: w, height: h, numChannels: 4);
   for (var y = 0; y < h; y++) {
     for (var x = 0; x < w; x++) {
       var sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
-      for (final f in resized) {
-        final px = f.getPixel(x, y);
+      for (var i = 0; i < resized.length; i++) {
+        final f = resized[i];
+        final sx = x + shifts[i].$1;
+        final sy = y + shifts[i].$2;
+        if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
+        final px = f.getPixel(sx, sy);
         final lum = (0.299 * px.r + 0.587 * px.g + 0.114 * px.b) / 255.0;
         final exposed = math.exp(-math.pow(lum - 0.5, 2) / (2 * 0.2 * 0.2));
         final sat = (math.max(px.r, math.max(px.g, px.b)) - math.min(px.r, math.min(px.g, px.b))) / 255.0;

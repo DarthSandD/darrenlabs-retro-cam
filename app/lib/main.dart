@@ -607,6 +607,19 @@ Future<Uint8List?> _nativeEnhance(Uint8List bytes) async {
   }
 }
 
+/// Native aligned HDR merge, v44. Same alignment and fusion math
+/// as the Dart fallback, Kotlin speed. Null on any failure.
+Future<Uint8List?> _nativeMergeHdr(List<Uint8List> frames) async {
+  try {
+    final result = await _nativeChannel.invokeMethod<Uint8List>('mergeHdr', <String, Object>{
+      'frames': frames,
+    });
+    return result;
+  } catch (_) {
+    return null;
+  }
+}
+
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
 // never blocks the UI thread on a full phone photo decode and resize.
 Uint8List _downscaleTo720(Uint8List bytes) {
@@ -684,7 +697,10 @@ Widget _cameraCard({required RetroFilter filter, required bool selected, require
                 // LiquidGlassContainer over it, with the before detailed
                 // coloured icon centred in it, concentric, for every filter.
                 Container(decoration: const BoxDecoration(gradient: LinearGradient(colors: [Color(0xFF2A2A2A), Color(0xFF000000)], begin: Alignment.topLeft, end: Alignment.bottomRight))),
-                if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover))),
+                // v44 smoothness: decode thumbs at card size, not
+                // full size, so strip and picker scrolling does not
+                // pay full-resolution image decode per card.
+                if (thumb != null) Positioned.fill(child: Opacity(opacity: 0.6, child: Image.memory(thumb, fit: BoxFit.cover, cacheWidth: 256))),
                 Positioned.fill(child: LiquidGlassContainer(borderRadius: 24, blur: 20, opacity: 0.25, warp: false, filter: false, child: Center(child: _filterIcon(filter, iconSize)))),
               ],
             )),
@@ -1394,6 +1410,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       } catch (_) {}
     }
     if (frames.length < 2) return frames.isNotEmpty ? frames.first : (await controller.takePicture()).readAsBytes();
+    // v44: native aligned merge first, Dart aligned merge as
+    // fallback, middle frame if both fail. HDR never loses a shot.
+    final nativeMerged = await _nativeMergeHdr(frames);
+    if (nativeMerged != null) return nativeMerged;
     try {
       return await compute(hdrFusionIsolateJob, frames);
     } catch (_) {
@@ -2814,6 +2834,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v44 - Aligned HDR'), subtitle: Text('HDR frames are now aligned before merging, in native Kotlin with a Dart fallback, so hand shake no longer ghosts edges. Thumbs also decode at card size for smoother scrolling.')),
           ListTile(title: Text('v43 - Native engine, smoother still'), subtitle: Text('HDR look and sharpening now run in native Kotlin for faster saves, with lighter menu blur, an isolated filter strip, and a capped image cache for a smoother viewfinder.')),
           ListTile(title: Text('v42 - HDR and smoother camera'), subtitle: Text('3-frame HDR capture, HDR look and sharpening for clearer photos, plus a smoother viewfinder: faster thumbs, calmer zoom, and 120 Hz kept after resume.')),
           ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Capture now tries the highest practical resolution first, with one JPEG encode instead of two, so saved photos stay much clearer on the S23 Ultra.')),

@@ -80,6 +80,33 @@ void main() {
     expect(decoded.getPixel(4, 4).r, greaterThan(40));
   });
 
+  test('estimateFrameShift recovers a hand-shake shift', () {
+    final reference = solid(96, 96, 0, 0, 0);
+    for (var y = 0; y < 96; y++) {
+      for (var x = 0; x < 96; x++) {
+        final v = ((x * 37 + y * 91 + ((x ~/ 8) * (y ~/ 8)) * 53) % 200) + 28;
+        reference.setPixelRgba(x, y, v, v, v, 255);
+      }
+    }
+    // Frame is the same scene shifted by (+8, -4): frame(x, y)
+    // holds reference(x - 8, y + 4), so the estimator, which
+    // samples frame(x + dx, y + dy), should report dx = 8, dy = -4
+    // up to its 4px search step.
+    final shifted = solid(96, 96, 0, 0, 0);
+    for (var y = 0; y < 96; y++) {
+      for (var x = 0; x < 96; x++) {
+        final rx = x - 8;
+        final ry = y + 4;
+        if (rx < 0 || rx >= 96 || ry < 0 || ry >= 96) continue;
+        final px = reference.getPixel(rx, ry);
+        shifted.setPixelRgba(x, y, px.r, px.g, px.b, 255);
+      }
+    }
+    final shift = estimateFrameShift(reference, shifted);
+    expect((shift.$1 - 8).abs(), lessThanOrEqualTo(4));
+    expect((shift.$2 + 4).abs(), lessThanOrEqualTo(4));
+  });
+
   test('processPhotoBytes caps a very large frame to 4000px', () {
     final big = solid(5000, 3000, 120, 100, 80);
     final bytes = img.encodeJpg(big, quality: 80);

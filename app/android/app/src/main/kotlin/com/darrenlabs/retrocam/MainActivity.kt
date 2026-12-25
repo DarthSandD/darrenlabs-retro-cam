@@ -53,6 +53,24 @@ class MainActivity : FlutterActivity() {
                             }.start()
                         }
                     }
+                    "mergeHdr" -> {
+                        val frames = (call.argument<List<*>>("frames") ?: emptyList<Any>())
+                            .filterIsInstance<ByteArray>()
+                        if (frames.size < 2) {
+                            result.error("BAD_ARGS", "need at least 2 frames", null)
+                        } else {
+                            Thread {
+                                try {
+                                    val out = mergeHdr(frames)
+                                    runOnUiThread { result.success(out) }
+                                } catch (e: Exception) {
+                                    runOnUiThread {
+                                        result.error("MERGE_FAILED", e.message, null)
+                                    }
+                                }
+                            }.start()
+                        }
+                    }
                     "cameraCapabilities" -> {
                         try {
                             result.success(cameraCapabilities())
@@ -179,6 +197,142 @@ class MainActivity : FlutterActivity() {
         outBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
         outBitmap.recycle()
         return stream.toByteArray()
+    }
+
+    /**
+     * Aligned exposure fusion, v44. Same math as mergeHdrFrames in
+     * filters.dart: each frame aligned to the middle frame by an
+     * integer shift search, then per-pixel weighted by exposure
+     * and saturation. Kotlin IntArray loops on a background thread
+     * replace the Dart isolate merge, which was the slowest part
+     * of an HDR capture. Dart remains the fallback.
+     */
+    private fun mergeHdr(frameBytes: List<ByteArray>): ByteArray {
+        val bitmaps = frameBytes.mapNotNull { bytes ->
+            BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+        }
+        if (bitmaps.size < 2) throw IllegalArgumentException("Could not decode HDR bracket")
+        val width = bitmaps.minOf { it.width }.coerceAtMost(4000)
+        val height = bitmaps.minOf { it.height }
+        val scaledHeight = if (bitmaps.minOf { it.width } > 4000) {
+            (height.toDouble() * 4000.0 / bitmaps.minOf { it.width }).toInt().coerceAtLeast(1)
+        } else {
+            height
+        }
+        val frames = bitmaps.map { bitmap ->
+            val scaled = if (bitmap.width == width && bitmap.height == scaledHeight) {
+                bitmap
+            } else {
+                Bitmap.createScaledBitmap(bitmap, width, scaledHeight, true)
+            }
+            val pixels = IntArray(width * scaledHeight)
+            scaled.getPixels(pixels, 0, width, 0, 0, width, scaledHeight)
+            if (scaled !== bitmap) scaled.recycle()
+            bitmap.recycle()
+            pixels
+        }
+        val referenceIndex = frames.size / 2
+        val shifts = frames.mapIndexed { index, pixels ->
+            if (index == referenceIndex) {
+                intArrayOf(0, 0)
+            } else {
+                estimateShift(frames[referenceIndex], pixels, width, scaledHeight)
+            }
+        }
+        val out = IntArray(width * scaledHeight)
+        for (y in 0 until scaledHeight) {
+            for (x in 0 until width) {
+                var sr = 0.0
+                var sg = 0.0
+                var sb = 0.0
+                var sw = 0.0
+                for (i in frames.indices) {
+                    val sx = x + shifts[i][0]
+                    val sy = y + shifts[i][1]
+                    if (sx < 0 || sy < 0 || sx >= width || sy >= scaledHeight) continue
+                    val p = frames[i][sy * width + sx]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val lum = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
+                    val d = lum - 0.5
+                    val exposed = Math.exp(-(d * d) / (2 * 0.2 * 0.2))
+                    val sat = (maxOf(r, g, b) - minOf(r, g, b)) / 255.0
+                    val weight = exposed * (0.5 + sat)
+                    sr += r * weight
+                    sg += g * weight
+                    sb += b * weight
+                    sw += weight
+                }
+                out[y * width + x] = if (sw <= 0.0) {
+                    frames[referenceIndex][y * width + x]
+                } else {
+                    (0xFF shl 24) or
+                        (clamp255(sr / sw) shl 16) or
+                        (clamp255(sg / sw) shl 8) or
+                        clamp255(sb / sw)
+                }
+            }
+        }
+        val outBitmap = Bitmap.createBitmap(width, scaledHeight, Bitmap.Config.ARGB_8888)
+        outBitmap.setPixels(out, 0, width, 0, 0, width, scaledHeight)
+        val stream = ByteArrayOutputStream()
+        outBitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)
+        outBitmap.recycle()
+        return stream.toByteArray()
+    }
+
+    private fun estimateShift(
+        reference: IntArray,
+        frame: IntArray,
+        width: Int,
+        height: Int
+    ): IntArray {
+        val step = 4
+        val maxShift = 24
+        if (width < 32 || height < 32) return intArrayOf(0, 0)
+        fun lum(pixels: IntArray, x: Int, y: Int): Double {
+            val p = pixels[y * width + x]
+            return 0.299 * ((p shr 16) and 0xFF) +
+                0.587 * ((p shr 8) and 0xFF) +
+                0.114 * (p and 0xFF)
+        }
+        var bestDx = 0
+        var bestDy = 0
+        var bestScore = Double.MAX_VALUE
+        var dy = -maxShift
+        while (dy <= maxShift) {
+            var dx = -maxShift
+            while (dx <= maxShift) {
+                var sum = 0.0
+                var sumSq = 0.0
+                var n = 0
+                var y = maxShift
+                while (y < height - maxShift) {
+                    var x = maxShift
+                    while (x < width - maxShift) {
+                        val diff = lum(frame, x + dx, y + dy) - lum(reference, x, y)
+                        sum += diff
+                        sumSq += diff * diff
+                        n++
+                        x += step * 2
+                    }
+                    y += step * 2
+                }
+                if (n > 0) {
+                    val mean = sum / n
+                    val score = sumSq / n - mean * mean
+                    if (score < bestScore) {
+                        bestScore = score
+                        bestDx = dx
+                        bestDy = dy
+                    }
+                }
+                dx += step
+            }
+            dy += step
+        }
+        return intArrayOf(bestDx, bestDy)
     }
 
     private fun tone(v: Double, strength: Double): Int {
