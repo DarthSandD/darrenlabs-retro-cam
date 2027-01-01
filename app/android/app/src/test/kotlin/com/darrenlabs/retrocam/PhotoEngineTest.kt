@@ -131,7 +131,8 @@ class PhotoEngineTest {
     fun savedPhotoKeepsIsoAndSaysHowManyFramesWereUsed() {
         val frames = listOf("a.jpg", "b.jpg", "c.jpg").map { sidewaysJpeg(it).path }
         ExifInterface(frames[0]).apply {
-            setAttribute("PhotographicSensitivity", "800")
+            @Suppress("DEPRECATION")
+            setAttribute(ExifInterface.TAG_ISO_SPEED_RATINGS, "800")
             setAttribute(ExifInterface.TAG_GPS_LATITUDE, "1/1,0/1,0/1")
             saveAttributes()
         }

@@ -1053,6 +1053,7 @@ String ffmpegVideoFilter(
   double saturationAdjust = 0,
   double lutIntensity = 1.0,
   int quarterTurns = 0,
+  bool grainEnabled = true,
 }) {
   final params = _params[filter]!;
   final lut = lutIntensity.clamp(0.0, 1.0);
@@ -1062,7 +1063,7 @@ String ffmpegVideoFilter(
   final gain = m[0] + m[1] + m[2];
   String num(double v) => v.toStringAsFixed(4);
   final turns = quarterTurns % 4;
-  final grain = (params.grain * lut).round();
+  final grain = grainEnabled ? (params.grain * lut).round() : 0;
   return [
     if (turns == 1) 'transpose=clock',
     if (turns == 2) 'hflip,vflip',

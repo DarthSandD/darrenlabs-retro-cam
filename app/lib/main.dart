@@ -22,6 +22,7 @@ import 'camera_engine.dart';
 import 'camera_icons.dart';
 import 'filters.dart';
 import 'spring.dart';
+import 'viewfinder_ui.dart';
 
 Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
@@ -133,6 +134,7 @@ Future<bool> _applyVideoFilter(
   double saturationAdjust = 0,
   double lutIntensity = 1.0,
   int quarterTurns = 0,
+  bool grainEnabled = true,
 }) async {
   try {
     final session = await FFmpegKit.executeWithArguments([
@@ -140,7 +142,7 @@ Future<bool> _applyVideoFilter(
       '-i',
       inputPath,
       '-vf',
-      ffmpegVideoFilter(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lutIntensity, quarterTurns: quarterTurns),
+      ffmpegVideoFilter(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lutIntensity, quarterTurns: quarterTurns, grainEnabled: grainEnabled),
       '-c:v',
       'libx264',
       '-preset',
@@ -578,6 +580,7 @@ Uint8List captureIsolateJob(({Uint8List bytes, PhotoSettings settings}) job) {
     quarterTurns: s.quarterTurns,
     hdrLook: true,
     sharpen: true,
+    grainEnabled: s.grain,
   );
 }
 
@@ -821,10 +824,16 @@ class _PickerPageState extends State<PickerPage> {
   }
 }
 
+/// What lies over the bottom of the preview. One at a time.
+enum _Panel { none, films, styles, exposure }
+
 class ViewfinderPage extends StatefulWidget {
-  const ViewfinderPage({super.key, required this.filter, this.testPreview});
+  const ViewfinderPage({super.key, required this.filter, this.testPreview, this.testTilt});
   final RetroFilter filter;
+
+  /// Stand-ins for the camera and the tilt sensor, in tests.
   final Widget? testPreview;
+  final Stream<double?> Function()? testTilt;
   @override
   State<ViewfinderPage> createState() => _ViewfinderPageState();
 }
@@ -835,11 +844,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _recording = false;
   DateTime? _recordStart;
   PhotoSettings? _recordSettings;
-  bool _showStrip = false;
+  _Panel _panel = _Panel.none;
   late final AnimationController _menuController;
   late final AnimationController _shutterController;
   final ScrollController _stripController = ScrollController();
-  bool _showStylePad = false;
   bool _showMenu = false;
   bool _nightMode = false;
   double _zoomLevel = 1.0;
@@ -850,13 +858,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   // or 10x offers those presets instead of clamping them away.
   double _minZoom = 1.0;
   double _maxZoom = 4.0;
-  bool _showExposure = false;
   int _aspectIndex = 0;
   final List<(double, String)> _aspects = [(0.75, '3:4'), (1.333, '4:3'), (1.0, '1:1'), (0.5625, '9:16')];
-  String? _filterNotice;
-  int _filterNoticeToken = 0;
-  bool _showAspectOverlay = false;
-  int _aspectOverlayToken = 0;
+  String? _notice;
+  int _noticeToken = 0;
   double _padX = 0.5;
   double _padY = 0.5;
   double _lutIntensity = 1.0;
@@ -867,6 +872,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _flash = false;
   int _timerSeconds = 0;
   bool _grid = true;
+  bool _level = true;
+  bool _grain = true;
   double _temp = 0;
   double _saturationAdjust = 0;
   final double _tint = 0;
@@ -895,6 +902,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   final SerialQueue _videoQueue = SerialQueue();
   int _pendingSaves = 0;
   int _countdownToken = 0;
+
+  /// Frames taken and planned while a burst runs, null otherwise.
+  (int, int)? _burst;
+
+  /// The newest photo or video, for the Album button.
+  File? _latest;
   Timer? _thumbTimer;
 
   @override
@@ -904,6 +917,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 400));
     _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
+    albumRevision.addListener(_loadLatest);
+    _loadLatest();
     _loadHiddenFilters().then((_) {
       if (mounted) setState(() {});
     });
@@ -1113,6 +1128,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   @override
   void dispose() {
     _thumbTimer?.cancel();
+    albumRevision.removeListener(_loadLatest);
     WidgetsBinding.instance.removeObserver(this);
     _menuController.dispose();
     _shutterController.dispose();
@@ -1138,28 +1154,92 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
-  void _selectFilter(RetroFilter f) {
-    if (_recording) return;
-    final token = ++_filterNoticeToken;
-    setState(() {
-      _filter = f;
-      _filterNotice = f.label;
-    });
+  /// A short word over the preview that goes away by itself.
+  void _showNotice(String text) {
+    final token = ++_noticeToken;
+    setState(() => _notice = text);
     Future<void>.delayed(const Duration(milliseconds: 1200), () {
-      if (mounted && token == _filterNoticeToken) setState(() => _filterNotice = null);
+      if (mounted && token == _noticeToken) setState(() => _notice = null);
     });
   }
 
+  void _selectFilter(RetroFilter f) {
+    if (_recording) return;
+    setState(() => _filter = f);
+    _showNotice(f.label);
+  }
+
   void _cycleAspect() {
-    final token = ++_aspectOverlayToken;
+    setState(() => _aspectIndex = (_aspectIndex + 1) % (_aspects.length + 1));
+    _showNotice(_aspectIndex < _aspects.length ? _aspects[_aspectIndex].$2 : 'Full screen');
+  }
+
+  void _togglePanel(_Panel panel) {
+    if (_recording) return;
+    setState(() => _panel = _panel == panel ? _Panel.none : panel);
+    if (_showMenu) _setMenu(false);
+  }
+
+  void _setVideoMode(bool video) {
+    if (_recording || _busy || _countdown > 0 || video == _videoMode) return;
     setState(() {
-      _aspectIndex = (_aspectIndex + 1) % (_aspects.length + 1);
-      _showAspectOverlay = true;
+      _videoMode = video;
+      if (video && _filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
+      if (!video && _filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
     });
-    _setMenu(false);
-    Future<void>.delayed(const Duration(milliseconds: 1500), () {
-      if (mounted && token == _aspectOverlayToken) setState(() => _showAspectOverlay = false);
-    });
+  }
+
+  Future<void> _toggleFlash() async {
+    setState(() => _flash = !_flash);
+    try {
+      if (_controller != null) await _applyFlash(_controller!);
+    } catch (e) {
+      if (mounted) setState(() => _flash = false);
+      _showMessage('This camera has no light');
+    }
+  }
+
+  void _toggleNight() => setState(() {
+        _nightMode = !_nightMode;
+        // Night photos come out a little brighter, unless the exposure
+        // was already set by hand.
+        if (_nightMode && _exposure == 0) _exposure = _nightExposure;
+        if (!_nightMode && _exposure == _nightExposure) _exposure = 0;
+      });
+
+  static const double _nightExposure = 0.3;
+
+  /// Between the back and the front. With several cameras on one side
+  /// the first one is used, and the lens sheet has the others.
+  Future<void> _flipCamera() async {
+    if (_cameras.length < 2 || _busy || _recording || _countdown > 0) return;
+    final now = _cameras[_cameraIndex].lensDirection;
+    final next = _cameras.indexWhere((c) => c.lensDirection == (now == CameraLensDirection.back ? CameraLensDirection.front : CameraLensDirection.back));
+    await _startCamera(next >= 0 ? next : (_cameraIndex + 1) % _cameras.length);
+  }
+
+  void _setZoom(double zoom) {
+    setState(() => _zoomLevel = zoom);
+    _zoom.push(zoom);
+  }
+
+  Future<void> _loadLatest() async {
+    try {
+      final dir = await _galleryDir();
+      File? newest;
+      var time = -1;
+      await for (final f in dir.list()) {
+        if (f is! File || !isAlbumFile(f.path)) continue;
+        final t = capturedMillis(f);
+        if (t > time) {
+          time = t;
+          newest = f;
+        }
+      }
+      if (mounted) setState(() => _latest = newest);
+    } catch (_) {
+      // No storage yet: the button keeps its plain icon.
+    }
   }
 
   PhotoSettings _currentSettings({double? aspect, int quarterTurns = 0}) => PhotoSettings(
@@ -1172,6 +1252,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         aspect: aspect,
         quarterTurns: quarterTurns,
         night: _nightMode,
+        grain: _grain,
       );
 
   /// Quarter turns to apply to a shot. The front camera looks the other
@@ -1254,7 +1335,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<void> _filterVideo(File dest, PhotoSettings s) async {
     _showMessage('Video saved. Adding the filter, keep Camellia open.');
     final filtered = File('${dest.path}.tmp');
-    final ok = await _applyVideoFilter(dest.path, filtered.path, s.filter, tempAdjust: s.temp, tintAdjust: s.tint, exposureAdjust: s.exposure, saturationAdjust: s.saturation, lutIntensity: s.lut, quarterTurns: s.quarterTurns) && await atomicReplaceVideo(dest, filtered);
+    final ok = await _applyVideoFilter(dest.path, filtered.path, s.filter, tempAdjust: s.temp, tintAdjust: s.tint, exposureAdjust: s.exposure, saturationAdjust: s.saturation, lutIntensity: s.lut, quarterTurns: s.quarterTurns, grainEnabled: s.grain) && await atomicReplaceVideo(dest, filtered);
     if (!ok && await filtered.exists()) await filtered.delete();
     if (!await dest.exists()) return;
     albumRevision.value++;
@@ -1295,9 +1376,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       context: context,
       backgroundColor: const Color(0xFF1C1C1E),
       shape: const RoundedRectangleBorder(borderRadius: BorderRadius.vertical(top: Radius.circular(24))),
+      isScrollControlled: true,
       builder: (sheetContext) {
         return SafeArea(
-          child: Padding(
+          child: SingleChildScrollView(
             padding: const EdgeInsets.fromLTRB(20, 16, 20, 24),
             child: Column(
               mainAxisSize: MainAxisSize.min,
@@ -1428,27 +1510,32 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   /// failure fails the capture. Extra frames are a bonus.
   Future<List<String>> _takeFrames(CameraController controller, {required bool night}) async {
     final frames = [(await controller.takePicture()).path];
+    if (!night && !_hdrEnabled) return frames;
+    var ev = 0.0;
     try {
-      if (night) {
-        for (var i = 0; i < 3; i++) {
-          frames.add((await controller.takePicture()).path);
+      final scene = _hdrEnabled ? await nativeSceneStats(frames.first) : null;
+      final extra = extraFrames(scene, hdr: _hdrEnabled, night: night, minEv: _minExposureOffset, maxEv: _maxExposureOffset);
+      for (final (i, offset) in extra.indexed) {
+        if (!mounted) break;
+        setState(() => _burst = (i + 1, extra.length + 1));
+        if (offset != ev) {
+          ev = offset;
+          await controller.setExposureOffset(offset);
+          // Let the preview settle on the new exposure.
+          await Future<void>.delayed(const Duration(milliseconds: 120));
         }
-      } else if (_hdrEnabled && _maxExposureOffset > _minExposureOffset) {
-        final offsets = hdrOffsets(await nativeExposureStats(frames.first), _minExposureOffset, _maxExposureOffset);
-        if (offsets.isNotEmpty) {
-          try {
-            for (final offset in offsets) {
-              await controller.setExposureOffset(offset);
-              // Let the preview settle on the new exposure.
-              await Future<void>.delayed(const Duration(milliseconds: 120));
-              frames.add((await controller.takePicture()).path);
-            }
-          } finally {
-            await controller.setExposureOffset(0);
-          }
-        }
+        frames.add((await controller.takePicture()).path);
       }
-    } catch (_) {}
+    } catch (_) {
+      // The frames so far still make a photo.
+    } finally {
+      if (ev != 0) {
+        try {
+          await controller.setExposureOffset(0);
+        } catch (_) {}
+      }
+      if (mounted) setState(() => _burst = null);
+    }
     return frames;
   }
 
@@ -1487,7 +1574,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       if (picked == null || !mounted) return;
       // Same path as a capture, without a crop. Both engines bound the
       // size while decoding, so a 200MP gallery photo is safe.
-      final settings = PhotoSettings(filter: _filter, temp: _temp, tint: _tint, exposure: _exposure, saturation: _saturationAdjust, lut: _lutIntensity);
+      final settings = PhotoSettings(filter: _filter, temp: _temp, tint: _tint, exposure: _exposure, saturation: _saturationAdjust, lut: _lutIntensity, grain: _grain, denoise: false);
       unawaited(_trackSave(_photoQueue.add(() => _savePhoto([picked.path], settings))));
     } catch (e) {
       if (mounted) {
@@ -1516,832 +1603,687 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 
 
-  Widget _menuItem(String label, IconData icon, VoidCallback onTap, {bool active = false, double width = 106}) {
-    return GestureDetector(
-      onTap: onTap,
+  ColorFilter get _liveColour => ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity));
+
+  /// The camera picture in a box of the given size, with the colour and
+  /// the frame of the chosen camera, or what stands in the way of it.
+  Widget _preview(double width, double height) {
+    final controller = _controller;
+    if (widget.testPreview != null) {
+      return ColorFiltered(colorFilter: _liveColour, child: FittedBox(fit: BoxFit.cover, clipBehavior: Clip.hardEdge, child: SizedBox(width: 300, height: 400, child: widget.testPreview!)));
+    }
+    if (_error != null) {
+      return Center(
+        child: Padding(
+          padding: const EdgeInsets.all(32),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.no_photography_outlined, size: 40, color: Colors.white54),
+              const SizedBox(height: 16),
+              Text(_error!, textAlign: TextAlign.center, style: const TextStyle(fontSize: 15, height: 1.5)),
+              const SizedBox(height: 20),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: kActive, foregroundColor: Colors.black, minimumSize: const Size(0, kTouch)),
+                onPressed: () async {
+                  if (_permissionPermanentlyDenied) {
+                    // Returns as soon as Settings opens. _reviveCamera
+                    // picks up the new permission when the user is back.
+                    await openAppSettings();
+                  } else {
+                    setState(() => _error = null);
+                    _initCamera();
+                  }
+                },
+                child: Text(_permissionPermanentlyDenied ? 'Open Settings' : 'Grant permission'),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+    if (controller == null || !controller.value.isInitialized) {
+      return const Center(child: CircularProgressIndicator(color: kActive, strokeWidth: 3));
+    }
+    // The live camera is a native texture, not content drawn by Flutter.
+    // No FittedBox over it: scaling a Texture that way can render black
+    // on Android with Impeller. OverflowBox lets the picture be larger
+    // than the box it is cropped to, so it is never stretched.
+    final sensorAspect = controller.value.aspectRatio;
+    final previewAspect = sensorAspect == 0 ? width / height : 1 / sensorAspect;
+    // The same texture can be shown in several tiles at once, which is
+    // what makes the multi-lens layouts possible.
+    Widget live(double w, double h) {
+      final wide = previewAspect >= w / h;
+      return SizedBox(
+        width: w,
+        height: h,
+        child: ClipRect(
+          child: ColorFiltered(
+            colorFilter: _liveColour,
+            child: OverflowBox(
+              maxWidth: wide ? h * previewAspect : w,
+              maxHeight: wide ? h : w / previewAspect,
+              child: CameraPreview(controller),
+            ),
+          ),
+        ),
+      );
+    }
+
+    final short = width < height ? width : height;
+    Widget framed(BoxBorder border) => Stack(children: [live(width, height), Positioned.fill(child: DecoratedBox(decoration: BoxDecoration(border: border)))]);
+    // The frame of the camera, live. The saved photo gets the full frame
+    // from the photo engine. Videos never get one, so video mode does not
+    // promise one either. Square instant shows its white border here, but
+    // its square crop only happens on save.
+    switch (_videoMode ? FrameKind.none : _filter.frame) {
+      case FrameKind.golf:
+        const gap = 3.0;
+        Widget row() => Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [for (var i = 0; i < 2; i++) live((width - gap) / 2, (height - gap) / 2)]);
+        return Column(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [row(), row()]);
+      case FrameKind.threeD:
+        return Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [for (var i = 0; i < 2; i++) live((width - 4) / 2, height)]);
+      case FrameKind.half:
+        return Stack(children: [live(width, height), Center(child: Container(width: 4, height: height, color: Colors.black))]);
+      case FrameKind.instant:
+      case FrameKind.squareInstant:
+        final side = BorderSide(color: Colors.white, width: short * 0.06);
+        return framed(Border(left: side, right: side, top: side, bottom: BorderSide(color: Colors.white, width: short * 0.12)));
+      case FrameKind.slide:
+        return framed(Border.all(color: Colors.black, width: short * 0.08));
+      case FrameKind.sprocket:
+        final band = height * 0.08;
+        Widget strip() => Container(
+              height: band,
+              color: Colors.black,
+              child: Row(mainAxisAlignment: MainAxisAlignment.spaceEvenly, children: [for (var i = 0; i < 8; i++) Container(width: band * 0.5, height: band * 0.5, color: Colors.white70)]),
+            );
+        return Stack(children: [live(width, height), Positioned(top: 0, left: 0, right: 0, child: strip()), Positioned(bottom: 0, left: 0, right: 0, child: strip())]);
+      case FrameKind.none:
+        return live(width, height);
+    }
+  }
+
+  /// Film name and format, then the switches worth a glance before a
+  /// shot. Yellow is on.
+  Widget _topBar(String aspectLabel) {
+    Widget quick(String tip, IconData icon, bool on, VoidCallback? onTap, {double size = 23}) => IconButton(
+          tooltip: tip,
+          isSelected: on,
+          constraints: const BoxConstraints.tightFor(width: 46, height: kTouch),
+          padding: EdgeInsets.zero,
+          icon: Icon(icon, size: size, color: on ? kActive : kInk),
+          onPressed: onTap,
+        );
+    return SizedBox(
+      height: _topBarHeight,
+      child: Row(
+        mainAxisAlignment: MainAxisAlignment.center,
+        children: [
+          Flexible(
+            child: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: () => _togglePanel(_Panel.films),
+              child: Padding(
+                padding: const EdgeInsets.only(left: 16, right: 10),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    FittedBox(fit: BoxFit.scaleDown, child: Text(_filter.label.toUpperCase(), maxLines: 1, style: const TextStyle(color: kInk, fontSize: 14.5, height: 1.25, letterSpacing: 0.6, fontWeight: FontWeight.w600))),
+                    Text('$aspectLabel  ${_videoMode ? 'MP4' : 'JPEG'}', style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.35, letterSpacing: 0.4, fontWeight: FontWeight.w500)),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          quick('Flash', _flash ? Icons.flash_on_rounded : Icons.flash_off_rounded, _flash, _toggleFlash),
+          if (!_videoMode) ...[
+            quick('HDR', _hdrEnabled ? Icons.hdr_on_rounded : Icons.hdr_off_rounded, _hdrEnabled, _busy ? null : () => setState(() => _hdrEnabled = !_hdrEnabled), size: 30),
+            quick('Night Mode', _nightMode ? Icons.bedtime_rounded : Icons.bedtime_outlined, _nightMode, _busy ? null : _toggleNight),
+            if (_timerSeconds > 0) quick('Timer', _timerSeconds == 3 ? Icons.timer_3_rounded : Icons.timer_10_rounded, true, _busy ? null : _cycleTimer),
+          ],
+        ],
+      ),
+    );
+  }
+
+  void _cycleTimer() => setState(() => _timerSeconds = switch (_timerSeconds) { 0 => 3, 3 => 10, _ => 0 });
+
+  Widget _shutter() {
+    final burst = _burst;
+    return Semantics(
+      label: _videoMode ? (_recording ? 'Stop recording' : 'Record') : 'Shutter',
+      button: true,
+      child: GestureDetector(
+        onTap: _capture,
+        onTapDown: (_) => _springShutter(0.92, buttonSpring),
+        onTapUp: (_) => _springShutter(1.0, popSpring),
+        onTapCancel: () => _springShutter(1.0, popSpring),
+        child: AnimatedBuilder(
+          animation: _shutterController,
+          builder: (context, child) => Transform.scale(scale: _shutterController.value, child: child),
+          child: SizedBox.square(
+            dimension: 80,
+            child: Stack(
+              alignment: Alignment.center,
+              children: [
+                Container(decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.35), border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 3))),
+                // Fills up while several frames are taken.
+                if (_busy && !_recording)
+                  Positioned.fill(child: Padding(padding: const EdgeInsets.all(1.5), child: CircularProgressIndicator(strokeWidth: 3, color: kActive, value: burst == null ? null : burst.$1 / burst.$2))),
+                AnimatedContainer(
+                  duration: const Duration(milliseconds: 180),
+                  width: _recording ? 34 : 66,
+                  height: _recording ? 34 : 66,
+                  decoration: BoxDecoration(
+                    color: _videoMode ? const Color(0xFFE53935) : (_busy ? kInk.withValues(alpha: 0.6) : Colors.white),
+                    borderRadius: BorderRadius.circular(_recording ? 8 : 33),
+                  ),
+                  child: _countdown > 0 ? const Icon(Icons.close_rounded, color: Colors.black, size: 30) : null,
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  Widget _albumButton() {
+    final latest = _latest;
+    return Stack(
+      alignment: Alignment.center,
+      children: [
+        RoundButton(
+          label: 'Album',
+          onTap: _recording ? null : () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())),
+          onLongPress: _recording ? null : _importPhoto,
+          child: latest == null || latest.path.endsWith('.mp4')
+              ? Icon(latest == null ? Icons.photo_library_outlined : Icons.play_arrow_rounded, color: kInk, size: 24)
+              : Image.file(
+                  latest,
+                  key: ValueKey('${latest.path} ${_editVersions[latest.path] ?? 0}'),
+                  width: 56,
+                  height: 56,
+                  fit: BoxFit.cover,
+                  cacheWidth: 200,
+                  gaplessPlayback: true,
+                  errorBuilder: (_, _, _) => const Icon(Icons.photo_library_outlined, color: kInk, size: 24),
+                ),
+        ),
+        if (_pendingSaves > 0) const IgnorePointer(child: SizedBox.square(dimension: 56, child: CircularProgressIndicator(strokeWidth: 2.5, color: kActive))),
+      ],
+    );
+  }
+
+  Widget _filmStrip() {
+    final films = RetroFilter.values.where((f) => (f.category == 'Video looks') == _videoMode).where((f) => f == _filter || !_hiddenFilters.contains(f));
+    return GlassPanel(
+      radius: 22,
+      padding: const EdgeInsets.only(top: 10),
       child: SizedBox(
-        width: width,
+        height: 112,
+        // Its own layer, so scrolling does not repaint the viewfinder.
+        child: RepaintBoundary(
+          child: ListView(
+            controller: _stripController,
+            physics: const BouncingScrollPhysics(),
+            scrollCacheExtent: ScrollCacheExtent.pixels(600),
+            scrollDirection: Axis.horizontal,
+            padding: const EdgeInsets.symmetric(horizontal: 8),
+            children: [
+              // First, so all 39 cameras are one tap from here.
+              Semantics(
+                button: true,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _openCameraManager,
+                  child: SizedBox(
+                    width: 76,
+                    child: Column(
+                      children: [
+                        Container(
+                          width: 64,
+                          height: 64,
+                          decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), color: Colors.black.withValues(alpha: 0.35), border: Border.all(color: Colors.white24)),
+                          child: const Icon(Icons.apps_rounded, color: kInk, size: 28),
+                        ),
+                        const SizedBox(height: 6),
+                        const Text('All cameras', style: TextStyle(fontSize: 10, height: 1.4, fontWeight: FontWeight.w500, color: Colors.white70)),
+                      ],
+                    ),
+                  ),
+                ),
+              ),
+              for (final f in films)
+                Padding(
+                  padding: const EdgeInsets.symmetric(horizontal: 3),
+                  child: _cameraCard(filter: f, selected: f == _filter, thumb: _thumbs[f], onTap: () => _selectFilter(f)),
+                ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  void _resetStyle() => setState(() {
+        _padX = 0.5;
+        _padY = 0.5;
+        _temp = 0;
+        _saturationAdjust = 0;
+        _exposure = 0;
+        _lutIntensity = 1.0;
+      });
+
+  Widget _panelButton(String label, IconData icon, VoidCallback onTap) => IconButton(
+        tooltip: label,
+        constraints: const BoxConstraints.tightFor(width: kTouch, height: kTouch),
+        icon: Icon(icon, color: kInk, size: 22),
+        onPressed: onTap,
+      );
+
+  Widget _stylePanel() {
+    const pad = 132.0;
+    Widget number(String name, String value) => Padding(
+          padding: const EdgeInsets.only(bottom: 6),
+          child: Row(
+            children: [
+              Expanded(child: Text(name, style: const TextStyle(color: Colors.white70, fontSize: 12, letterSpacing: 0.8))),
+              Text(value, style: const TextStyle(color: kInk, fontSize: 13, fontWeight: FontWeight.w600)),
+            ],
+          ),
+        );
+    String signed(double v) => '${v > 0.005 ? '+' : ''}${(v * 100).round()}';
+    return GlassPanel(
+      radius: 26,
+      padding: const EdgeInsets.fromLTRB(14, 14, 10, 14),
+      child: Row(
+        children: [
+          Semantics(
+            label: 'Style pad. Sideways for colour, up and down for tone.',
+            child: GestureDetector(
+              onPanDown: (d) => _updatePad(d.localPosition, pad, pad),
+              onPanUpdate: (d) => _updatePad(d.localPosition, pad, pad),
+              child: Container(
+                width: pad,
+                height: pad,
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(colors: [Color(0xFF7C7C84), Color(0xFF2B2B30), Color(0xFF0A0A0A)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
+                  borderRadius: BorderRadius.circular(20),
+                  border: Border.all(color: Colors.white24),
+                ),
+                child: Stack(
+                  children: [
+                    CustomPaint(size: const Size(pad, pad), painter: _DotsPainter(padX: _padX, padY: _padY)),
+                    Positioned(
+                      left: (_padX * pad - 11).clamp(0, pad - 24),
+                      top: (_padY * pad - 11).clamp(0, pad - 24),
+                      child: Container(width: 22, height: 22, decoration: const BoxDecoration(shape: BoxShape.circle, color: kInk, boxShadow: [BoxShadow(color: Colors.black38, blurRadius: 4)])),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(width: 16),
+          Expanded(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Row(
+                  children: [
+                    const Expanded(child: Text('STYLE', style: TextStyle(color: kInk, fontSize: 13, letterSpacing: 1.2, fontWeight: FontWeight.w600))),
+                    _panelButton('Reset style', Icons.refresh_rounded, _resetStyle),
+                    _panelButton('Close', Icons.close_rounded, () => _togglePanel(_Panel.styles)),
+                  ],
+                ),
+                number('TONE', signed(_exposure)),
+                number('COLOR', signed(_temp)),
+                number('PALETTE', '${(_lutIntensity * 100).round()}'),
+                Semantics(label: 'Palette strength', value: '${(_lutIntensity * 100).round()}%', child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) => setState(() => _lutIntensity = v))),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _exposurePanel() => GlassPanel(
+        radius: 30,
+        padding: const EdgeInsets.fromLTRB(18, 6, 6, 6),
+        child: Row(
+          children: [
+            const GlyphIcon(Glyph.exposure, size: 22),
+            Expanded(
+              child: SliderTheme(
+                data: SliderTheme.of(context).copyWith(trackHeight: 3, activeTrackColor: kActive, inactiveTrackColor: Colors.white24, thumbColor: kInk, tickMarkShape: SliderTickMarkShape.noTickMark),
+                child: Slider(value: _exposure.clamp(-1, 1), min: -1, max: 1, divisions: 20, semanticFormatterCallback: (v) => v.toStringAsFixed(1), onChanged: (v) => setState(() => _exposure = v.abs() < 0.01 ? 0 : v)),
+              ),
+            ),
+            SizedBox(width: 38, child: Text('${_exposure > 0.005 ? '+' : ''}${_exposure.toStringAsFixed(1)}', textAlign: TextAlign.center, style: const TextStyle(color: kInk, fontSize: 14, fontWeight: FontWeight.w600))),
+            _panelButton('Close', Icons.close_rounded, () => _togglePanel(_Panel.exposure)),
+          ],
+        ),
+      );
+
+  /// All controls. The sheet stays open for switches and closes for the
+  /// ones that open something else. Controls that videos ignore are
+  /// dimmed in video mode.
+  Widget _sheet(String aspectLabel) {
+    Widget Function(Color) icon(IconData data, [double size = 29]) => (c) => Icon(data, size: size, color: c);
+    Widget Function(Color) glyph(Glyph g) => (c) => GlyphIcon(g, size: 31, color: c);
+    void toggle(VoidCallback change) => setState(change);
+    final photo = !_videoMode;
+    final controls = [
+      SheetControl(label: 'FLASH', icon: icon(_flash ? Icons.flash_on_rounded : Icons.flash_off_rounded), active: _flash, onTap: _toggleFlash),
+      SheetControl(label: 'HDR', icon: icon(_hdrEnabled ? Icons.hdr_on_rounded : Icons.hdr_off_rounded, 38), active: _hdrEnabled, enabled: photo, onTap: () => toggle(() => _hdrEnabled = !_hdrEnabled)),
+      SheetControl(label: 'GRAIN', icon: glyph(Glyph.grain), active: _grain, onTap: () => toggle(() => _grain = !_grain)),
+      SheetControl(
+        label: 'TIMER',
+        icon: icon(switch (_timerSeconds) { 3 => Icons.timer_3_rounded, 10 => Icons.timer_10_rounded, _ => Icons.timer_outlined }),
+        active: _timerSeconds > 0,
+        enabled: photo,
+        value: _timerSeconds == 0 ? 'Off' : '$_timerSeconds seconds',
+        onTap: _cycleTimer,
+      ),
+      SheetControl(label: 'EXPOSURE', icon: glyph(Glyph.exposure), active: _exposure != 0, value: _exposure.toStringAsFixed(1), onTap: () => _togglePanel(_Panel.exposure)),
+      SheetControl(label: 'STYLES', icon: glyph(Glyph.styles), active: _temp != 0 || _lutIntensity != 1, onTap: () => _togglePanel(_Panel.styles)),
+      SheetControl(label: 'ASPECT', icon: (c) => AspectGlyph(aspectLabel, size: 34, color: c), enabled: photo, value: aspectLabel, onTap: _cycleAspect),
+      SheetControl(label: 'NIGHT MODE', icon: icon(Icons.bedtime_rounded), active: _nightMode, enabled: photo, onTap: _toggleNight),
+      SheetControl(label: 'GRID', icon: icon(Icons.grid_3x3_rounded), active: _grid, onTap: () => toggle(() => _grid = !_grid)),
+      SheetControl(label: 'LEVEL', icon: glyph(Glyph.level), active: _level, onTap: () => toggle(() => _level = !_level)),
+      SheetControl(
+        label: 'LENSES',
+        icon: icon(Icons.camera_rounded),
+        enabled: _cameras.isNotEmpty,
+        onTap: () {
+          _setMenu(false);
+          _showLensPicker();
+        },
+      ),
+      SheetControl(
+        label: 'IMPORT',
+        icon: icon(Icons.add_photo_alternate_outlined),
+        onTap: () {
+          _setMenu(false);
+          _importPhoto();
+        },
+      ),
+    ];
+    return GlassPanel(
+      radius: 38,
+      tint: 0.62,
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
         child: Column(
           mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.center,
           children: [
-            Container(
-              width: 68,
-              height: 68,
-              decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.30), border: Border.all(color: active ? Colors.amber.shade300 : Colors.white24)),
-              child: Center(child: Icon(icon, color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 32)),
+            Container(width: 40, height: 5, decoration: BoxDecoration(color: Colors.white38, borderRadius: BorderRadius.circular(3))),
+            const SizedBox(height: 22),
+            for (var row = 0; row < controls.length; row += 3) ...[
+              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [for (final c in controls.skip(row).take(3)) Expanded(child: c)]),
+              SizedBox(height: row + 3 < controls.length ? 24 : 12),
+            ],
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: Colors.white70, minimumSize: const Size(0, kTouch)),
+              icon: const Icon(Icons.restart_alt_rounded, size: 18),
+              label: const Text('Restart camera', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
+              onPressed: () {
+                _setMenu(false);
+                _restartCamera();
+              },
             ),
-            const SizedBox(height: 8),
-            Text(label, textAlign: TextAlign.center, style: TextStyle(color: active ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, height: 1.4, fontWeight: FontWeight.bold)),
           ],
         ),
       ),
     );
   }
 
-  Widget _stylesIcon() {
-    return SizedBox(
-      width: 32,
-      height: 32,
-      child: CustomPaint(painter: _DotsPainter()),
-    );
-  }
+  static const double _topBarHeight = 52;
+
+  /// Shutter row, mode row, and the gaps around them.
+  static const double _controlsHeight = 172;
 
   @override
   Widget build(BuildContext context) {
-    final reduceMotion = MediaQuery.of(context).disableAnimations;
-    final controller = _controller;
-    final screenAspect = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
-    final aspectList = [..._aspects, (screenAspect, 'FULL')];
-    final aspect = aspectList[_aspectIndex];
-    final maxPhotoHeight = MediaQuery.of(context).size.height * 0.62;
-    final fullPhotoWidth = MediaQuery.of(context).size.width - 16;
-    final photoWidth = fullPhotoWidth < maxPhotoHeight * aspect.$1 ? fullPhotoWidth : maxPhotoHeight * aspect.$1;
-    final tone = (_exposure.abs() * 100).round().toString().padLeft(2, '0');
-    final color = (_temp.abs() * 100).round().toString().padLeft(2, '0');
-    final palette = (_lutIntensity * 100).round().toString();
-    final bottomMode = _showStylePad ? 'styles' : (_showExposure ? 'exposure' : 'default');
-    return PopScope(
-      // Back closes the menu first, instead of leaving the app.
-      canPop: !_showMenu,
-      onPopInvokedWithResult: (didPop, _) {
-        if (!didPop) _setMenu(false);
-      },
-      child: Scaffold(
-      backgroundColor: Colors.black,
-      body: SafeArea(
-        child: Stack(
-          children: [
-            Column(
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 8, 16, 4),
-                  child: SizedBox(
-                    height: 36,
+    final media = MediaQuery.of(context);
+    final screen = media.size;
+    final reduceMotion = media.disableAnimations;
+    final full = screen.width / screen.height;
+    // Videos are always recorded in 9:16, whatever the photo ratio is.
+    final (ratio, aspectLabel) = _videoMode ? (0.5625, '9:16') : [..._aspects, (full, 'FULL')][_aspectIndex];
+    final controlsTop = screen.height - media.padding.bottom - _controlsHeight;
+    final top = media.padding.top + _topBarHeight;
+
+    // Edge to edge. Tall ratios run on under the controls, all others
+    // end above them.
+    final double photoWidth;
+    final double photoHeight;
+    final double photoTop;
+    if (ratio < 0.7) {
+      photoHeight = (screen.width / ratio).clamp(0, screen.height).toDouble();
+      photoWidth = photoHeight * ratio;
+      photoTop = top < screen.height - photoHeight ? top : screen.height - photoHeight;
+    } else {
+      final room = controlsTop - top;
+      photoHeight = screen.width / ratio < room ? screen.width / ratio : room;
+      photoWidth = photoHeight * ratio;
+      // The spare room under 3:4 is small and belongs to the controls.
+      // Flatter pictures sit in the middle.
+      photoTop = ratio < 0.8 ? top : top + (room - photoHeight) / 2;
+    }
+    final photoBottom = photoTop + photoHeight;
+    final overlaps = photoBottom > controlsTop + 1;
+    final overlayBottom = screen.height - (overlaps ? controlsTop : photoBottom) + 8;
+    final stops = zoomPresets(_minZoom, _maxZoom);
+
+    final panel = switch (_panel) {
+      _Panel.films => _filmStrip(),
+      _Panel.styles => _stylePanel(),
+      _Panel.exposure => _exposurePanel(),
+      _Panel.none => ZoomStops(stops: stops, zoom: _zoomLevel, onPick: _setZoom),
+    };
+
+    // The controls have fixed places around the picture, so their text
+    // follows the system size only part of the way.
+    return MediaQuery.withClampedTextScaling(
+      maxScaleFactor: 1.25,
+      child: PopScope(
+        // Back closes what is open first, instead of leaving the app.
+        canPop: !_showMenu && _panel == _Panel.none,
+        onPopInvokedWithResult: (didPop, _) {
+          if (didPop) return;
+          if (_showMenu) {
+            _setMenu(false);
+          } else {
+            setState(() => _panel = _Panel.none);
+          }
+        },
+        child: Scaffold(
+          backgroundColor: Colors.black,
+          body: Stack(
+            fit: StackFit.expand,
+            children: [
+              Positioned(
+                left: (screen.width - photoWidth) / 2,
+                top: photoTop,
+                width: photoWidth,
+                height: photoHeight,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: _panel == _Panel.none ? null : () => setState(() => _panel = _Panel.none),
+                  onScaleStart: (_) => _zoomBase = _zoomLevel,
+                  onScaleUpdate: (d) {
+                    // The camera gets the newest zoom only, and the
+                    // label rebuilds at most every 50ms.
+                    final controller = _controller;
+                    if (controller == null || !controller.value.isInitialized || d.pointerCount < 2) return;
+                    final next = (_zoomBase * d.scale).clamp(_minZoom, _maxZoom);
+                    _zoom.push(next);
+                    final now = DateTime.now();
+                    if (now.difference(_lastZoomAt).inMilliseconds >= 50 || (next - _zoomLevel).abs() > 0.5) {
+                      _lastZoomAt = now;
+                      setState(() => _zoomLevel = next);
+                    } else {
+                      _zoomLevel = next;
+                    }
+                  },
+                  onScaleEnd: (_) => setState(() {}),
+                  child: ClipRect(
                     child: Stack(
-                      alignment: Alignment.center,
+                      fit: StackFit.expand,
                       children: [
-                        Center(
-                          child: ClipRRect(
-                            borderRadius: BorderRadius.circular(20),
-                            child: BackdropFilter(
-                              filter: ui.ImageFilter.blur(sigmaX: 12, sigmaY: 12),
-                              child: Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
-                                decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white38), borderRadius: BorderRadius.circular(20)),
-                                child: FittedBox(fit: BoxFit.scaleDown, child: Text.rich(TextSpan(children: [TextSpan(text: 'TONE ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$tone  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold)), TextSpan(text: 'COLOR ', style: TextStyle(color: Colors.white70)), TextSpan(text: '$color  ', style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold)), TextSpan(text: 'PALETTE ', style: TextStyle(color: Colors.white70)), TextSpan(text: palette, style: TextStyle(color: Color(0xFFF2F2F7), fontWeight: FontWeight.bold))], style: TextStyle(fontSize: 13, letterSpacing: 1.0, height: 1.4)))),
-                              ),
-                            ),
-                          ),
-                        ),
-                        Align(
-                          alignment: Alignment.centerLeft,
-                          child: IconButton(tooltip: 'Restart camera', icon: Icon(Icons.refresh, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: _restartCamera),
-                        ),
-                        Align(
-                          alignment: Alignment.centerRight,
-                          child: IconButton(tooltip: 'Controls', icon: Icon(Icons.grid_on, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 24), onPressed: () => _setMenu(!_showMenu)),
-                        ),
+                        RepaintBoundary(child: _preview(photoWidth, photoHeight)),
+                        if (_error == null && _grid) const GridLines(),
+                        if (_error == null && _level) LevelLine(source: widget.testTilt),
+                        if (_countdown > 0)
+                          Center(child: Text('$_countdown', style: const TextStyle(fontSize: 110, fontWeight: FontWeight.w500, shadows: [Shadow(blurRadius: 24, color: Colors.black54)]))),
                       ],
                     ),
                   ),
                 ),
-                Center(
-                  child: Padding(
-                    padding: const EdgeInsets.symmetric(horizontal: 8),
-                    child: Container(
-                      decoration: BoxDecoration(borderRadius: BorderRadius.circular(24), border: Border.all(color: Colors.white24)),
-                      child: SizedBox(
-                        width: photoWidth,
-                        height: photoWidth / aspect.$1,
-                      child: GestureDetector(
-                        onDoubleTap: () => setState(() => _grid = !_grid),
-                        onScaleStart: (_) => _zoomBase = _zoomLevel,
-                        onScaleUpdate: (d) {
-                          // The camera gets the newest zoom only, and the
-                          // label rebuilds at most every 50ms.
-                          final controller = _controller;
-                          if (controller == null || !controller.value.isInitialized || d.pointerCount < 2) return;
-                          final next = (_zoomBase * d.scale).clamp(_minZoom, _maxZoom);
-                          _zoom.push(next);
-                          final now = DateTime.now();
-                          if (now.difference(_lastZoomAt).inMilliseconds >= 50 || (next - _zoomLevel).abs() > 0.5) {
-                            _lastZoomAt = now;
-                            if (mounted) setState(() => _zoomLevel = next);
-                          } else {
-                            _zoomLevel = next;
-                          }
-                        },
-                        onScaleEnd: (_) => setState(() {}),
-                        child: ClipRRect(
-                          borderRadius: BorderRadius.circular(24),
-                          child: Stack(
-                            fit: StackFit.expand,
+              ),
+              // Keeps white text readable on a picture that runs under it.
+              if (overlaps)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  bottom: 0,
+                  height: _controlsHeight + media.padding.bottom + 70,
+                  child: const IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Color(0xB3000000)])))),
+                ),
+              if (photoTop < top - 1)
+                Positioned(
+                  left: 0,
+                  right: 0,
+                  top: 0,
+                  height: top + 30,
+                  child: const IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [Colors.transparent, Color(0xA6000000)])))),
+                ),
+              Positioned(left: 0, right: 0, top: media.padding.top, child: _topBar(aspectLabel)),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: (photoTop < top ? top : photoTop) + 14,
+                child: Center(
+                  child: _recording
+                      ? Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                          decoration: BoxDecoration(color: const Color(0xFFE53935), borderRadius: BorderRadius.circular(16)),
+                          child: _RecTimer(start: _recordStart!),
+                        )
+                      : AnimatedSwitcher(
+                          duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 160),
+                          child: _burst == null && _notice == null
+                              ? const SizedBox.shrink()
+                              : Container(
+                                  key: ValueKey(_burst == null ? _notice : 'burst'),
+                                  padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 7),
+                                  decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.55), borderRadius: BorderRadius.circular(18)),
+                                  child: Text(_burst == null ? _notice! : 'Hold still', style: const TextStyle(color: kInk, fontSize: 14, height: 1.3, fontWeight: FontWeight.w600)),
+                                ),
+                        ),
+                ),
+              ),
+              Positioned(
+                left: 8,
+                right: 8,
+                bottom: overlayBottom,
+                child: AnimatedSwitcher(
+                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 220),
+                  switchInCurve: Curves.easeOutCubic,
+                  switchOutCurve: Curves.easeInCubic,
+                  layoutBuilder: (child, previous) => Stack(alignment: Alignment.bottomCenter, children: [...previous, ?child]),
+                  transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.12), end: Offset.zero).animate(animation), child: child)),
+                  child: KeyedSubtree(key: ValueKey(_panel), child: _error == null || _panel != _Panel.none ? panel : const SizedBox.shrink()),
+                ),
+              ),
+              Positioned(
+                left: 0,
+                right: 0,
+                top: controlsTop,
+                height: _controlsHeight,
+                child: Center(
+                  child: ConstrainedBox(
+                    constraints: const BoxConstraints(maxWidth: 420),
+                    child: Padding(
+                      padding: const EdgeInsets.fromLTRB(28, 8, 28, 8),
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                        children: [
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
                             children: [
-                            // BackdropFilter cannot blur a live camera texture on
-                            // Android: the camera is a native texture, not
-                            // Flutter-drawn content, so raising BackdropFilter
-                            // sigma changed nothing on a real phone, even
-                            // though golden tests with a gradient preview
-                            // showed a blur. Blur the preview itself instead,
-                            // with ImageFiltered, which filters the camera
-                            // layer. Menu open softens the whole preview
-                            // (like an iOS sheet background), aspect window
-                            // softens it too, closed preview stays sharp.
-                            AnimatedBuilder(
-                              animation: _menuController,
-                              builder: (context, _) {
-                                final blur = _menuController.value * 15 + (_showAspectOverlay ? 12 : 0);
-                                Widget preview;
-                                if (widget.testPreview != null) {
-                                  preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: FittedBox(fit: BoxFit.cover, child: SizedBox(width: 100, height: 100 / 0.75, child: widget.testPreview!)));
-                                } else if (_error != null) {
-                                  preview = Center(
-                                    child: Padding(
-                                      padding: const EdgeInsets.all(24),
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          Text(_error!, textAlign: TextAlign.center),
-                                          const SizedBox(height: 16),
-                                          ElevatedButton(
-                                            onPressed: () async {
-                                              if (_permissionPermanentlyDenied) {
-                                                // Returns as soon as Settings opens.
-                                                // _reviveCamera picks up the new
-                                                // permission when the user is back.
-                                                await openAppSettings();
-                                              } else {
-                                                setState(() => _error = null);
-                                                _initCamera();
-                                              }
-                                            },
-                                            child: Text(_permissionPermanentlyDenied ? 'Open Settings' : 'Grant permission'),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  );
-                                } else if (controller != null && controller.value.isInitialized) {
-                                  // Live camera is a native texture, not Flutter-drawn content.
-                                  // No FittedBox over it: FittedBox scaling a Texture can
-                                  // render black on Android with Impeller, which is the
-                                  // remaining explanation for v29 staying black after
-                                  // ColorFiltered was removed. Cover sizing is done with
-                                  // OverflowBox, not Center+SizedBox: Center inside a
-                                  // Stack that forces fill can clamp the preview to the
-                                  // photo box instead of letting it overflow and be
-                                  // cropped, which stretches the sensor image to the
-                                  // photo aspect. That was the v30 warp. OverflowBox
-                                  // explicitly allows the preview to be larger than the
-                                  // photo box, cropped by the photo area ClipRRect,
-                                  // so no warp. Filter colour is restored here, without
-                                  // FittedBox: if this goes black again on phone, the
-                                  // filter matrix itself is the black cause, and v32
-                                  // will revert to unfiltered live preview.
-                                  final sensorAspect = controller.value.aspectRatio;
-                                  final previewAspect = sensorAspect == 0 ? aspect.$1 : 1 / sensorAspect;
-                                  final photoHeight = photoWidth / aspect.$1;
-                                  final double pw;
-                                  final double ph;
-                                  if (previewAspect >= aspect.$1) {
-                                    ph = photoHeight;
-                                    pw = photoHeight * previewAspect;
-                                  } else {
-                                    pw = photoWidth;
-                                    ph = photoWidth / previewAspect;
-                                  }
-                                  // One live tile: the colour-filtered camera
-                                  // texture, cover-sized to a box of the
-                                  // given size and aspect, cropped by that
-                                  // box. The same controller texture can be
-                                  // shown in several Texture widgets at
-                                  // once, which is what makes the multi-lens
-                                  // layouts below possible.
-                                  Widget liveTile(double tileW, double tileH, double tileAspect) {
-                                    final double tpw;
-                                    final double tph;
-                                    if (previewAspect >= tileAspect) {
-                                      tph = tileH;
-                                      tpw = tileH * previewAspect;
-                                    } else {
-                                      tpw = tileW;
-                                      tph = tileW / previewAspect;
-                                    }
-                                    return SizedBox(
-                                      width: tileW,
-                                      height: tileH,
-                                      child: ClipRRect(
-                                        child: ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: tpw, maxHeight: tph, alignment: Alignment.center, child: CameraPreview(controller))),
-                                      ),
-                                    );
-                                  }
-                                  // Live frames: until now the viewfinder
-                                  // only showed filter colour, never the
-                                  // frame, so multi-lens filters (golf
-                                  // 2x2, 3D side-by-side, half divider)
-                                  // and instant/slide/sprocket borders
-                                  // looked like they did nothing until
-                                  // after capture. The saved photo still
-                                  // gets the full frame from the filter
-                                  // pipeline; this only previews it live.
-                                  // Square instant shows its white border
-                                  // live, but its square crop only happens
-                                  // on save.
-                                  // Video mode always shows a single
-                                  // preview, even for a frame filter:
-                                  // recorded video gets colour only from
-                                  // ffmpeg, never the frame, so showing
-                                  // a golf grid live while recording
-                                  // would promise a grid the video
-                                  // will not have.
-                                  switch (_videoMode ? FrameKind.none : _filter.frame) {
-                                    case FrameKind.golf:
-                                      const gap = 3.0;
-                                      final tileW = (photoWidth - gap) / 2;
-                                      final tileH = (photoHeight - gap) / 2;
-                                      preview = Container(
-                                        width: photoWidth,
-                                        height: photoHeight,
-                                        color: Colors.black,
-                                        child: Column(
-                                          children: [
-                                            Row(children: [liveTile(tileW, tileH, aspect.$1), SizedBox(width: gap, height: tileH), liveTile(tileW, tileH, aspect.$1)]),
-                                            SizedBox(height: gap, width: photoWidth),
-                                            Row(children: [liveTile(tileW, tileH, aspect.$1), SizedBox(width: gap, height: tileH), liveTile(tileW, tileH, aspect.$1)]),
-                                          ],
-                                        ),
-                                      );
-                                      break;
-                                    case FrameKind.threeD:
-                                      const gap = 4.0;
-                                      final tileW = (photoWidth - gap) / 2;
-                                      preview = Container(
-                                        width: photoWidth,
-                                        height: photoHeight,
-                                        color: Colors.black,
-                                        child: Row(children: [liveTile(tileW, photoHeight, tileW / photoHeight), SizedBox(width: gap, height: photoHeight), liveTile(tileW, photoHeight, tileW / photoHeight)]),
-                                      );
-                                      break;
-                                    case FrameKind.half:
-                                      preview = Stack(
-                                        children: [
-                                          liveTile(photoWidth, photoHeight, aspect.$1),
-                                          Center(child: Container(width: 4, height: photoHeight, color: Colors.black)),
-                                        ],
-                                      );
-                                      break;
-                                    case FrameKind.instant:
-                                    case FrameKind.squareInstant:
-                                      final border = (photoWidth < photoHeight ? photoWidth : photoHeight) * 0.06;
-                                      preview = Stack(
-                                        children: [
-                                          liveTile(photoWidth, photoHeight, aspect.$1),
-                                          Positioned.fill(
-                                            child: Container(
-                                              decoration: BoxDecoration(border: Border(left: BorderSide(color: Colors.white, width: border), right: BorderSide(color: Colors.white, width: border), top: BorderSide(color: Colors.white, width: border), bottom: BorderSide(color: Colors.white, width: border * 2))),
-                                            ),
-                                          ),
-                                        ],
-                                      );
-                                      break;
-                                    case FrameKind.slide:
-                                      final border = (photoWidth < photoHeight ? photoWidth : photoHeight) * 0.08;
-                                      preview = Stack(
-                                        children: [
-                                          liveTile(photoWidth, photoHeight, aspect.$1),
-                                          Positioned.fill(
-                                            child: Container(decoration: BoxDecoration(border: Border.all(color: Colors.black, width: border))),
-                                          ),
-                                        ],
-                                      );
-                                      break;
-                                    case FrameKind.sprocket:
-                                      final stripH = photoHeight * 0.08;
-                                      Widget strip() {
-                                        return Container(
-                                          height: stripH,
-                                          color: Colors.black,
-                                          child: Row(
-                                            mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                                            children: [for (var i = 0; i < 8; i++) Container(width: stripH * 0.5, height: stripH * 0.5, color: Colors.white70)],
-                                          ),
-                                        );
-                                      }
-                                      preview = Stack(
-                                        children: [
-                                          liveTile(photoWidth, photoHeight, aspect.$1),
-                                          Positioned(top: 0, left: 0, right: 0, child: strip()),
-                                          Positioned(bottom: 0, left: 0, right: 0, child: strip()),
-                                        ],
-                                      );
-                                      break;
-                                    case FrameKind.none:
-                                      preview = ColorFiltered(colorFilter: ColorFilter.matrix(livePreviewMatrix(_filter, tempAdjust: _temp, tintAdjust: _tint, exposureAdjust: _exposure, saturationAdjust: _saturationAdjust, lutIntensity: _lutIntensity)), child: OverflowBox(maxWidth: pw, maxHeight: ph, alignment: Alignment.center, child: CameraPreview(controller)));
-                                      break;
-                                  }
-                                } else {
-                                  preview = const Center(child: CircularProgressIndicator());
-                                }
-                                if (blur < 0.1) return preview;
-                                // Menu/aspect dim: an opacity overlay over the texture, not a
-                                // filter, so the camera cannot go black when the menu opens.
-                                return Stack(
-                                  fit: StackFit.expand,
-                                  children: [
-                                    preview,
-                                    Container(color: Colors.black.withValues(alpha: (blur / 27 * 0.5).clamp(0.0, 0.5))),
-                                  ],
-                                );
-                              },
-                            ),
-                            if (_grid) const _GridOverlay(),
-                            if (_countdown > 0)
-                              Center(child: Text('$_countdown', style: const TextStyle(fontSize: 96, fontWeight: FontWeight.w500))),
-                            if (_recording)
-                              Positioned(
-                                top: 50,
-                                left: 0,
-                                right: 0,
-                                child: Center(
-                                  child: Container(
-                                    padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                                    decoration: BoxDecoration(color: Colors.red.withValues(alpha: 0.85), borderRadius: BorderRadius.circular(16)),
-                                    child: _RecTimer(start: _recordStart!),
+                              _whileIdle(
+                                RoundButton(
+                                  label: 'Cameras',
+                                  active: _panel == _Panel.films,
+                                  onTap: () => _togglePanel(_Panel.films),
+                                  onLongPress: _openCameraManager,
+                                  child: AnimatedSwitcher(
+                                    duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
+                                    switchInCurve: popCurve,
+                                    transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: ScaleTransition(scale: animation, child: child)),
+                                    child: SizedBox(key: ValueKey<RetroFilter>(_filter), width: 34, height: 34, child: _filterIcon(_filter, 34)),
                                   ),
                                 ),
                               ),
-                            Positioned(
-                              top: 10,
-                              left: 0,
-                              right: 0,
-                              child: Center(
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(16),
-                                  child: BackdropFilter(
-                                    filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
-                                      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.20), border: Border.all(color: Colors.white38), borderRadius: BorderRadius.circular(16)),
-                                      child: Text(_filter.label.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 13, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 1.5)),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            ),
-                            if (_filterNotice != null)
-                              Center(
-                                child: ClipRRect(
-                                  borderRadius: BorderRadius.circular(16),
-                                  child: BackdropFilter(
-                                    filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                                    child: Container(
-                                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                                      decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.30), borderRadius: BorderRadius.circular(16), border: Border.all(color: Colors.white38)),
-                                      child: Text(_filterNotice!.toUpperCase(), style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 16, fontWeight: FontWeight.bold, height: 1.3, letterSpacing: 1.5)),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            if (_showAspectOverlay)
-                              Positioned.fill(
-                                child: GestureDetector(
-                                  onTap: () => setState(() => _showAspectOverlay = false),
-                                  child: BackdropFilter(
-                                    filter: ui.ImageFilter.blur(sigmaX: 24, sigmaY: 24),
-                                    child: Container(
-                                      color: Colors.black.withValues(alpha: 0.25),
-                                      child: Center(
-                                        child: Container(
-                                          padding: const EdgeInsets.all(24),
-                                          decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.30), borderRadius: BorderRadius.circular(20), border: Border.all(color: Colors.white38)),
-                                          child: Column(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              const Text('ASPECT RATIO', style: TextStyle(color: Colors.white70, fontSize: 11, letterSpacing: 2.0)),
-                                              const SizedBox(height: 12),
-                                              Text(aspect.$2, style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 36, fontWeight: FontWeight.bold, height: 1.2)),
-                                              const SizedBox(height: 12),
-                                              Container(width: aspect.$1 * 80, height: 80, decoration: BoxDecoration(border: Border.all(color: Color(0xFFF2F2F7), width: 2), borderRadius: BorderRadius.circular(8))),
-                                              const SizedBox(height: 8),
-                                              const Text('Tap to dismiss', style: TextStyle(color: Colors.white70, fontSize: 11)),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            if (_zoomLevel > 1.01 || _zoomLevel < 0.99)
-                              Positioned(
-                                bottom: 10,
-                                left: 0,
-                                right: 0,
-                                child: Center(
-                                  child: ClipRRect(
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: BackdropFilter(
-                                      filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                                      child: Container(
-                                        padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                                        decoration: BoxDecoration(color: Colors.black.withValues(alpha: 0.25), borderRadius: BorderRadius.circular(10), border: Border.all(color: Colors.white24)),
-                                        child: Text('${lensNameForZoom(_zoomLevel)} · ${_zoomLevel.toStringAsFixed(1)}x', style: const TextStyle(color: Color(0xFFF2F2F7), fontSize: 12, fontWeight: FontWeight.w500)),
-                                      ),
-                                    ),
-                                  ),
-                                ),
-                              ),
-                            Positioned(
-                              top: 10,
-                              left: 10,
-                              child: Semantics(
-                                label: 'Lens picker',
-                                button: true,
-                                child: GestureDetector(
-                                  onTap: () { if (_recording) return; _showLensPicker(); },
-                                  // 48px touch target (checklist step 36); the icon stays 18px.
-                                  child: Container(width: 48, height: 48, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black54, border: Border.all(color: Colors.white24)), child: Icon(Icons.cameraswitch, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 18)),
-                                ),
-                              ),
-                            ),
-                          ],
+                              _shutter(),
+                              _whileIdle(RoundButton(label: 'Controls', onTap: () => _setMenu(!_showMenu), child: const GlyphIcon(Glyph.controls))),
+                            ],
                           ),
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-                ),
-                // 250ms, not 300ms, so rapid section taps settle faster
-                // and do not stack long panel animations. Slide uses the
-                // switch curve directly: the old code applied sheetCurve
-                // twice (switchInCurve, then again in CurvedAnimation),
-                // which double-springs the slide and reads as jitter.
-                AnimatedSwitcher(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 250),
-                  switchInCurve: sheetCurve,
-                  switchOutCurve: sheetCurve,
-                  transitionBuilder: (child, animation) => FadeTransition(
-                    opacity: animation,
-                    child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.2), end: Offset.zero).animate(animation), child: child),
-                  ),
-                  child: bottomMode == 'styles'
-                      ? Column(
-                          key: const ValueKey<String>('styles'),
-                          children: [
-                            const SizedBox(height: 12),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 16),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  GestureDetector(
-                                    onTap: () => setState(() => _showStylePad = false),
-                                    child: Container(width: 40, height: 40, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.transparent, border: Border.all(color: Colors.white24, width: 1.5)), child: Icon(Icons.close, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 20)),
-                                  ),
-                                GestureDetector(
-                                  onPanDown: (d) => _updatePad(d.localPosition, 128, 128),
-                                  onPanUpdate: (d) => _updatePad(d.localPosition, 128, 128),
-                                  child: Container(
-                                    width: 128,
-                                    height: 128,
-                                    decoration: BoxDecoration(
-                                      gradient: const LinearGradient(colors: [Color(0xFF8A8A92), Color(0xFF2B2B30), Color(0xFF0A0A0A)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
-                                      borderRadius: BorderRadius.circular(20),
-                                      border: Border.all(color: Colors.white24),
-                                    ),
-                                    child: Stack(
-                                      children: [
-                                        CustomPaint(size: const Size(128, 128), painter: _DotsPainter(padX: _padX, padY: _padY)),
-                                        Positioned(
-                                          left: _padX * 128 - 11,
-                                          top: _padY * 128 - 11,
-                                          child: Container(width: 22, height: 22, decoration: BoxDecoration(shape: BoxShape.circle, color: Color(0xFFF2F2F7), boxShadow: const [BoxShadow(color: Colors.black38, blurRadius: 4)])),
-                                        ),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                GestureDetector(
-                                  onTap: () => setState(() {
-                                    _padX = 0.5;
-                                    _padY = 0.5;
-                                    _temp = 0;
-                                    _saturationAdjust = 0;
-                                    _exposure = 0;
-                                    _lutIntensity = 1.0;
-                                  }),
-                                  child: Container(width: 40, height: 40, decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.transparent, border: Border.all(color: Colors.white24, width: 1.5)), child: Icon(Icons.refresh, color: Color(0xFFF2F2F7).withValues(alpha: 0.85), size: 20)),
-                                ),
-                              ],
-                              ),
-                            ),
-                            const SizedBox(height: 14),
-                            Padding(
-                              padding: const EdgeInsets.symmetric(horizontal: 114),
-                              child: Semantics(label: 'LUT intensity', value: '${(_lutIntensity * 100).round()}%', child: _LutIntensityBar(value: _lutIntensity, onChanged: (v) => setState(() => _lutIntensity = v))),
-                            ),
-                            const SizedBox(height: 16),
-                          ],
-                        )
-                      : bottomMode == 'exposure'
-                          ? Padding(
-                              key: const ValueKey<String>('exposure'),
-                              padding: const EdgeInsets.fromLTRB(24, 16, 24, 8),
-                              child: Row(
-                                children: [
-                                  const SizedBox(width: 70, child: Text('EXPOSURE', style: TextStyle(color: Colors.white70, fontSize: 11))),
-                                  Expanded(child: Slider(value: _exposure, min: -1, max: 1, divisions: 20, activeColor: Color(0xFFF2F2F7), inactiveColor: Colors.white24, onChanged: (v) => setState(() => _exposure = v))),
-                                  SizedBox(width: 40, child: Text(_exposure.toStringAsFixed(1), textAlign: TextAlign.right, style: const TextStyle(color: Colors.white70, fontSize: 12))),
-                                ],
-                              ),
-                            )
-                          : Padding(
-                              key: const ValueKey<String>('default'),
-                              padding: const EdgeInsets.fromLTRB(24, 12, 24, 8),
-                              child: Column(
-                                mainAxisSize: MainAxisSize.min,
-                                children: [
-                                  Row(
-                                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                                children: [
-                                  GestureDetector(onTap: () { if (_recording) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())); }, onLongPress: () { if (!_recording) _importPhoto(); }, child: SizedBox(width: 64, child: Center(child: Stack(
-                                    alignment: Alignment.center,
-                                    children: [
-                                      Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: _pendingSaves > 0 ? 0.45 : 0.85)),
-                                      if (_pendingSaves > 0) const SizedBox(width: 40, height: 40, child: CircularProgressIndicator(strokeWidth: 2)),
-                                    ],
-                                  )))),
-                                  Semantics(
-                                    label: 'Shutter',
-                                    button: true,
-                                    child: GestureDetector(
-                                    onTap: _capture,
-                                    onTapDown: (_) => _springShutter(0.92, buttonSpring),
-                                    onTapUp: (_) => _springShutter(1.0, popSpring),
-                                    onTapCancel: () => _springShutter(1.0, popSpring),
-                                    child: AnimatedBuilder(
-                                      animation: _shutterController,
-                                      builder: (context, shutterChild) => Transform.scale(scale: _shutterController.value, child: shutterChild),
-                                      child: Container(
-                                        width: 76,
-                                        height: 76,
-                                        decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: Color(0xFF8A7A5A), width: 4)),
-                                        child: Center(
-                                          child: _recording
-                                              ? Container(width: 40, height: 40, decoration: BoxDecoration(color: Colors.red, borderRadius: BorderRadius.circular(8)))
-                                              : Container(
-                                                  width: 62,
-                                                  height: 62,
-                                                  decoration: BoxDecoration(shape: BoxShape.circle, color: _busy ? Colors.white24 : (_videoMode ? Colors.red : Color(0xFFF2F2F7))),
-                                                  child: _busy ? const Padding(padding: EdgeInsets.all(16), child: CircularProgressIndicator(strokeWidth: 3)) : null,
-                                                ),
-                                        ),
-                                      ),
-                                    ),
-                                  ),
-                                  ),
-                                  Tooltip(
-                                    message: 'Cameras',
-                                    child: GestureDetector(
-                                      onTap: () => setState(() {
-                                        _showStrip = !_showStrip;
-                                        if (_showStrip) _showStylePad = false;
-                                      }),
-                                      onLongPress: _openCameraManager,
-                                      child: Column(
-                                        mainAxisSize: MainAxisSize.min,
-                                        children: [
-                                          AnimatedSwitcher(
-                                            duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
-                                            switchInCurve: popCurve,
-                                            transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: ScaleTransition(scale: animation, child: child)),
-                                            child: SizedBox(key: ValueKey<RetroFilter>(_filter), width: 36, height: 36, child: _filterIcon(_filter, 36)),
-                                          ),
-                                          SizedBox(
-                                            width: 64,
-                                            child: Text(_filter.label, maxLines: 1, overflow: TextOverflow.ellipsis, textAlign: TextAlign.center, style: const TextStyle(color: Colors.white70, fontSize: 10, height: 1.4, fontWeight: FontWeight.w500)),
-                                          ),
-                                        ],
-                                      ),
-                                    ),
-                                  ),
-                                    ],
-                                  ),
-                                  if (!_showStrip) const SizedBox(height: 10),
-                                  if (!_showStrip)
-                                    Row(
-                                      mainAxisAlignment: MainAxisAlignment.center,
-                                      children: [
-                                        TextButton(onPressed: () { if (_recording) return; setState(() {
-                                          _videoMode = false;
-                                          if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                        }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.w500 : FontWeight.bold))),
-                                        TextButton(onPressed: () { if (_recording) return; setState(() {
-                                          _videoMode = true;
-                                          if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                        }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.bold : FontWeight.w500))),
-                                      ],
-                                    ),
-                                  if (_videoMode && !_showStrip)
-                                    const Padding(
-                                      padding: EdgeInsets.only(bottom: 4),
-                                      child: Center(child: Text('Video saves with its filter applied', style: TextStyle(color: Colors.white54, fontSize: 11))),
-                                    ),
-                                ],
-                              ),
-                            ),
-                ),
-                AnimatedSize(
-                  duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 250),
-                  curve: sheetCurve,
-                  child: _showStrip
-                      ? Column(
-                          children: [
-                            Padding(
-                              padding: const EdgeInsets.symmetric(vertical: 2),
-                              child: Row(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  TextButton(onPressed: () { if (_recording) return; setState(() {
-                                    _videoMode = false;
-                                    if (_filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                  }); }, child: Text('Photo', style: TextStyle(color: _videoMode ? Colors.white54 : Color(0xFFF2F2F7), fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.w500 : FontWeight.bold))),
-                                  TextButton(onPressed: () { if (_recording) return; setState(() {
-                                    _videoMode = true;
-                                    if (_filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                  }); }, child: Text('Video', style: TextStyle(color: _videoMode ? Color(0xFFF2F2F7) : Colors.white54, fontSize: 16, height: 1.4, fontWeight: _videoMode ? FontWeight.bold : FontWeight.w500))),
-                                ],
-                              ),
-                            ),
-                            SizedBox(
-                              height: 104,
-                              // v43 smoothness: isolate the strip layer
-                              // so scrolling it does not repaint the
-                              // viewfinder, and viewfinder rebuilds do
-                              // not repaint the strip.
-                              child: RepaintBoundary(
-                                child: ListView(
-                                controller: _stripController,
-                                physics: const BouncingScrollPhysics(),
-                                scrollCacheExtent: ScrollCacheExtent.pixels(600),
-                                scrollDirection: Axis.horizontal,
-                                padding: const EdgeInsets.symmetric(horizontal: 12),
-                                children: RetroFilter.values.where((f) => _videoMode ? f.category == 'Video looks' : f.category != 'Video looks').where((f) => f == _filter || !_hiddenFilters.contains(f)).map((f) {
-                                  return Padding(
-                                    padding: const EdgeInsets.symmetric(horizontal: 4),
-                                    child: _cameraCard(filter: f, selected: f == _filter, thumb: _thumbs[f], onTap: () => _selectFilter(f)),
-                                  );
-                                }).toList(),
-                                ),
-                              ),
-                            ),
-                          ],
-                        )
-                      : const SizedBox.shrink(),
-                ),
-                const Spacer(),
-                Center(child: Container(width: 120, height: 4, decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2)))),
-                const SizedBox(height: 8),
-              ],
-            ),
-            AnimatedBuilder(
-              animation: _menuController,
-              builder: (context, _) {
-                final menuValue = _menuController.value;
-                // Closed menu must not stay in the tree: at value 0 it was
-                // translated down only 400px with opacity 0, so an invisible
-                // menu card still covered the bottom strip area and swallowed
-                // strip taps in both Photo and Video modes. Returning an
-                // empty widget when closed fixes the picker.
-                if (menuValue <= 0.01) return const SizedBox.shrink();
-                return Stack(
-                  children: [
-                    if (menuValue > 0.01)
-                      Positioned.fill(
-                        child: GestureDetector(onTap: () => _setMenu(false), child: Container(color: Colors.transparent)),
-                      ),
-                    Align(
-                      alignment: Alignment.bottomCenter,
-                      child: Transform.translate(
-                        offset: Offset(0, (1 - menuValue) * 400),
-                        child: Opacity(
-                          opacity: menuValue,
-                          child: Padding(
-                    padding: const EdgeInsets.fromLTRB(12, 0, 12, 12),
-                    child: ClipRRect(
-                    borderRadius: BorderRadius.circular(36),
-                    child: BackdropFilter(
-                      // v43 smoothness: sigma 45 over the live texture
-                      // was the most expensive blur in the app. 20
-                      // keeps the frosted look at a fraction of the
-                      // GPU cost while the menu animates.
-                      filter: ui.ImageFilter.blur(sigmaX: 20, sigmaY: 20),
-                      child: Container(
-                        decoration: BoxDecoration(
-                          gradient: LinearGradient(colors: [Color(0xFFF2F2F7).withValues(alpha: 0.12), Colors.black.withValues(alpha: 0.15)], begin: Alignment.topCenter, end: Alignment.bottomCenter),
-                          border: const Border(top: BorderSide(color: Colors.white38)),
-                        ),
-                        padding: const EdgeInsets.fromLTRB(24, 16, 24, 24),
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          children: [
-                            Center(child: Container(width: 40, height: 4, decoration: BoxDecoration(color: Colors.white38, borderRadius: BorderRadius.circular(2)))),
-                            const SizedBox(height: 80),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                _menuItem('FLASH', _flash ? Icons.flash_on : Icons.flash_off, () async {
-                                  final next = !_flash;
-                                  setState(() => _flash = next);
-                                  try {
-                                    if (controller != null) await _applyFlash(controller);
-                                  } catch (e) {
-                                    if (context.mounted) {
-                                      setState(() => _flash = !next);
-                                      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Flashlight unavailable: $e')));
-                                    }
-                                  }
-                                }, active: _flash),
-                                _menuItem('LIVE', Icons.play_circle_outline, () { if (_recording) return; setState(() {
-                                  _videoMode = !_videoMode;
-                                  if (_videoMode && _filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
-                                  if (!_videoMode && _filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
-                                }); }, active: _videoMode),
-                                _menuItem('TIMER', Icons.timer, () => setState(() => _timerSeconds = _timerSeconds == 0 ? 3 : 0), active: _timerSeconds > 0),
-                              ],
-                            ),
-                            const SizedBox(height: 48),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                _menuItem('EXPOSURE', Icons.exposure, () {
-                                  setState(() {
-                                    _showExposure = !_showExposure;
-                                    if (_showExposure) _showStylePad = false;
-                                  });
-                                  _setMenu(false);
-                                }),
-                                GestureDetector(
-                                  onTap: () {
-                                    setState(() {
-                                      _showStylePad = !_showStylePad;
-                                      if (_showStylePad) _showExposure = false;
-                                    });
-                                    _setMenu(false);
-                                  },
-                                  child: SizedBox(
-                                    width: 106,
-                                    child: Column(
-                                      mainAxisSize: MainAxisSize.min,
-                                      crossAxisAlignment: CrossAxisAlignment.center,
-                                      children: [
-                                        Container(
-                                          width: 68,
-                                          height: 68,
-                                          decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.30), border: Border.all(color: _showStylePad ? Colors.amber.shade300 : Colors.white24)),
-                                        child: Center(child: _stylesIcon()),
-                                      ),
-                                      const SizedBox(height: 6),
-                                        Text('STYLES', textAlign: TextAlign.center, style: TextStyle(color: _showStylePad ? Colors.amber.shade300 : Color(0xFFF2F2F7), fontSize: 14, letterSpacing: 2.0, height: 1.4, fontWeight: FontWeight.bold)),
-                                      ],
-                                    ),
-                                  ),
-                                ),
-                                _menuItem('ASPECT', Icons.aspect_ratio, () => _cycleAspect()),
-                              ],
-                            ),
-                            const SizedBox(height: 48),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                              children: [
-                                _menuItem('NIGHT MODE', Icons.nightlight_round, () => setState(() {
-                                  _nightMode = !_nightMode;
-                                  _exposure = _nightMode ? 0.3 : 0;
-                                }), active: _nightMode, width: 140),
-                                _menuItem('HDR', Icons.hdr_on, () => setState(() => _hdrEnabled = !_hdrEnabled), active: _hdrEnabled, width: 140),
-                              ],
-                            ),
-                          ],
-                        ),
+                          Row(
+                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                            children: [
+                              _whileIdle(_albumButton()),
+                              Flexible(child: _whileIdle(ModeSwitch(video: _videoMode, onChanged: _setVideoMode))),
+                              _whileIdle(RoundButton(label: 'Switch camera', onTap: _flipCamera, child: const GlyphIcon(Glyph.flip))),
+                            ],
+                          ),
+                        ],
                       ),
                     ),
                   ),
                 ),
               ),
-            ),
+              AnimatedBuilder(
+                animation: _menuController,
+                builder: (context, sheet) {
+                  final open = _menuController.value;
+                  // A closed sheet must not stay in the tree, or it would
+                  // swallow taps meant for the controls under it.
+                  if (open <= 0.01) return const SizedBox.shrink();
+                  return Stack(
+                    children: [
+                      Positioned.fill(
+                        child: GestureDetector(onTap: () => _setMenu(false), child: ColoredBox(color: Colors.black.withValues(alpha: 0.28 * open))),
+                      ),
+                      Align(alignment: Alignment.bottomCenter, child: FractionalTranslation(translation: Offset(0, 1 - open), child: sheet)),
+                    ],
+                  );
+                },
+                child: GestureDetector(
+                  onVerticalDragUpdate: (d) => _menuController.value -= (d.primaryDelta ?? 0) / 520,
+                  onVerticalDragEnd: (d) => _setMenu((d.primaryVelocity ?? 0) < 500 && _menuController.value > 0.7),
+                  child: ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: 460, maxHeight: screen.height - top),
+                    child: Padding(padding: EdgeInsets.fromLTRB(10, 0, 10, media.padding.bottom + 10), child: _sheet(aspectLabel)),
+                  ),
+                ),
+              ),
+            ],
           ),
-          ],
-        );
-        },
-      ),
-          ],
-        ),
       ),
       ),
     );
   }
+
+  /// Dimmed and out of reach while a video records: a change would not
+  /// reach the recording any more.
+  Widget _whileIdle(Widget child) => IgnorePointer(ignoring: _recording, child: AnimatedOpacity(duration: const Duration(milliseconds: 150), opacity: _recording ? 0.3 : 1, child: child));
 }
 
 /// LUT slider row for Darkroom. Public so widget tests in another
@@ -2466,23 +2408,6 @@ class _DotsPainter extends CustomPainter {
 
   @override
   bool shouldRepaint(covariant CustomPainter oldDelegate) => oldDelegate is _DotsPainter && (oldDelegate.padX != padX || oldDelegate.padY != padY);
-}
-
-class _GridOverlay extends StatelessWidget {
-  const _GridOverlay();
-  @override
-  Widget build(BuildContext context) {
-    Widget row() => Expanded(
-          child: Row(
-            children: [Expanded(child: Container()), Container(width: 1, color: Colors.white38), Expanded(child: Container()), Container(width: 1, color: Colors.white38), Expanded(child: Container())],
-          ),
-        );
-    return IgnorePointer(
-      child: Column(
-        children: [row(), Container(height: 1, color: Colors.white38), row(), Container(height: 1, color: Colors.white38), row()],
-      ),
-    );
-  }
 }
 
 class DarkroomPage extends StatefulWidget {
