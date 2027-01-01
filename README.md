@@ -13,7 +13,11 @@ An original vintage camera for Android, built in Flutter.
 Local checks: `flutter analyze` and `flutter test` in `app/`.
 
 Release APK is built by GitHub Actions, manual trigger only:
-`.github/workflows/android-apk.yml` (flutter analyze, test, build release APK).
+`.github/workflows/android-apk.yml` (flutter analyze, test, build release APK, native engine tests).
+
+Native engine tests need one Android build first, then `./gradlew :app:testDebugUnitTest` in `app/android/`.
+
+An APK only updates an installed Camellia when both carry the same signing key. CI uses the permanent key from repository secrets, listed in the workflow file, and warns when they are missing.
 
 ## Notes
 

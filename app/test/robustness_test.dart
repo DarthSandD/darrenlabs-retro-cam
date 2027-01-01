@@ -2,6 +2,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 
+import 'package:retrocam/camera_engine.dart';
 import 'package:retrocam/main.dart';
 
 void main() {

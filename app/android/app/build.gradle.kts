@@ -4,6 +4,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// Release signing comes from environment variables, which CI fills from
+// repository secrets. Every CI runner invents its own debug key, so two
+// debug-signed builds can never update each other: the phone demands an
+// uninstall, and that deletes the Album.
+val releaseKeystore: String? = System.getenv("CAMELLIA_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+
 android {
     namespace = "com.darrenlabs.retrocam"
     compileSdk = flutter.compileSdkVersion
@@ -15,7 +21,7 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
+        // Never change this: it is what lets a new build update the installed app.
         applicationId = "com.darrenlabs.retrocam"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
@@ -29,11 +35,21 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        if (releaseKeystore != null) {
+            create("release") {
+                storeFile = file(releaseKeystore)
+                storePassword = System.getenv("CAMELLIA_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("CAMELLIA_KEY_ALIAS")
+                keyPassword = System.getenv("CAMELLIA_KEY_PASSWORD")
+            }
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            // Debug key only as a fallback, so a local release build works.
+            signingConfig = signingConfigs.getByName(if (releaseKeystore != null) "release" else "debug")
         }
     }
 }
@@ -46,4 +62,10 @@ kotlin {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+    // Runs the Bitmap code for real in JVM tests, no emulator needed.
+    testImplementation("org.robolectric:robolectric:4.16")
 }

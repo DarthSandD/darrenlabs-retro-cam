@@ -238,6 +238,34 @@ Built whole screen to Darren's exact iPhone Styles screenshot (two phones: contr
 - Slider cropped: the old _LutIntensityBar was a 16px container with a 24px knob at top -4, so the Stack clipped the knob top and bottom. Now the bar is a 28px container with the 16px bar centred inside it and the 24px knob fully inside (top 2 to 26), with Clip.none, plus 16px padding below the slider in Styles so it is not tight to the home bar.
 - Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v17/ (test theme also set to Inter, so the shots show the real font).
 
+## v45 - Engine audit: one native pipeline, safer saves, correct rotation
+
+Scope: a full audit of the app, the native code, the tests, and CI, then fixes in order of severity. Nothing here is phone-proven. It is proven by analyze, tests, and a local release build only. The phone test list is at the end of this entry.
+
+One pipeline. A capture used to be decoded and encoded up to three times, with the film look first and the HDR tone curve and sharpening on top, so grain was sharpened and white borders turned grey. PhotoEngine.kt now does one decode and one encode: align and merge, tone, film colour, sharpening, grain, vignette, frame. PhotoMath.kt holds the maths with no Android types, so it runs in plain JVM tests. Dart keeps its own version for Darkroom, imports that native cannot read, and as the fallback, and both are held to the same pixels by test/golden/colour_pass.txt. After a deliberate look change, run `UPDATE_GOLDEN=1 flutter test test/native_parity_test.dart` and then the native tests.
+
+Rotation. BitmapFactory ignores the rotation stored in a JPEG, so v43 and v44 would save merged or enhanced portrait shots sideways on phones that store it that way. The engine now decodes upright. Photos and videos taken with the phone held sideways are turned upright too, because the screen itself is locked to portrait.
+
+HDR. The normal frame is taken first and always kept. Extra frames are only taken when the scene is really blown out or crushed, and a failed extra frame no longer costs the photo. The dark frame is used only in highlights and the bright frame only in shadows, and pixels that disagree with the normal frame are ignored, which is what stops moving people from ghosting. Alignment is now to the pixel (it was 4px steps). Rotation between frames is not modelled.
+
+Night Mode was only +0.3 exposure. It now averages four frames, rejecting motion, and lifts shadows further. It is not Night Sight: exposures are ordinary length and there is no RAW.
+
+Saves. The shutter is free as soon as the camera is, and photos and videos finish in background queues. Settings are frozen at the tap. Files are written beside the target and renamed, so a crash leaves the old photo or the new one, never half of one. Recordings are kept if the filter fails, if Stop is tapped twice, or if the app goes to the background. Recordings stranded as .bak by older versions are brought back to the Album.
+
+Darkroom. Save with no changes no longer writes a Slide 35 filter over the photo. Editing starts at LUT 0, so a date stamp alone does not recolour it.
+
+Video colour is now the same matrix as the viewfinder (it was a rough eq and colorbalance match).
+
+Signing. Each CI runner creates its own debug key, so v41, v43 and v44 carry three different certificates and cannot update each other. Installing one needs an uninstall, which deletes the Album. CI now signs with a permanent key when these repository secrets exist: CAMELLIA_KEYSTORE_BASE64, CAMELLIA_KEYSTORE_PASSWORD, CAMELLIA_KEY_ALIAS, CAMELLIA_KEY_PASSWORD. Without them it still builds, with a warning. The move to the permanent key needs one last uninstall, so the Album must be exported first (Album, Select, Save to Photos). Never commit the keystore, and keep two backups: if it is lost, updates in place are over for good.
+
+Backup. The Album is now excluded from Android cloud backup, because the Privacy text says no photos leave the phone. Direct phone-to-phone transfer still includes it.
+
+Verified locally, Flutter 3.47.7: analyze clean, 63 Flutter tests, 19 native tests (PhotoMathTest, PhotoEngineTest), release APK built and signed through the new key path with a throwaway key, versionCode 45. All 39 video filter chains were run through a desktop ffmpeg and land within 5 of 255 of the viewfinder matrix. Not verified: anything on a phone, CI itself, and the ImageDecoder path, which only runs on a device.
+
+Left for later: a Camera2 burst engine with zero shutter lag, tap to focus, RAW, and splitting main.dart.
+
+Phone test list: (1) preview is not black, back and front. (2) HDR shot of a window from inside, phone upright: upright, no halo, no ghost when someone walks past. (3) Same shot with the phone held sideways both ways, back and front. (4) Night Mode against HDR in a dim room. (5) Ten quick taps: all ten land in the Album. (6) Lens picker shows the ultra-wide. (7) Light on, switch to front and back: light returns. (8) Record 10 seconds, press Home while recording: the video is in the Album. (9) Video colour next to its preview. (10) Date stamp, 3D, golf and sprocket on a saved photo. (11) Import a HEIC photo. (12) Edit, Save with no changes: the photo is unchanged.
+
 ## v44 - Aligned HDR, native merge (Darren, 2026-12-25 15:40 WIB: "Anyway just complete the job", "Keep improving")
 
 HDR alignment: estimateFrameShift searches integer shifts up to 24px on a luminance grid sampled every 4px, scoring by variance of the luminance difference so the exposure offset between bracket frames does not move the best shift. mergeHdrFrames aligns each frame to the middle frame before exposure fusion. Native Kotlin mergeHdr runs the same alignment and fusion on a background thread, Dart aligned merge is the fallback, middle frame if both fail. Moving subjects can still ghost, deghosting is a later step. Smoothness: thumbs decode at cacheWidth 256 instead of full size. WhatsNew v44, pubspec 1.0.0+44, new alignment test (shift recovery within the 4px search step).
