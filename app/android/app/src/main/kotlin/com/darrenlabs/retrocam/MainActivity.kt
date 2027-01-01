@@ -1,13 +1,19 @@
 package com.darrenlabs.retrocam
 
+import android.app.ActivityManager
 import android.content.Context
 import android.hardware.camera2.CameraCharacteristics
+import android.hardware.Sensor
+import android.hardware.SensorEvent
+import android.hardware.SensorEventListener
+import android.hardware.SensorManager
 import android.hardware.camera2.CameraManager
 import android.os.Build
 import android.view.OrientationEventListener
 import android.view.Surface
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
+import io.flutter.plugin.common.EventChannel
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.util.concurrent.Executor
@@ -18,11 +24,14 @@ import java.util.concurrent.Executors
  *
  * Methods:
  * - developPhoto: camera files in, one finished JPEG out (PhotoEngine).
- * - exposureStats: how much of a shot is blown out or crushed, so
- *   HDR only takes extra frames when the scene needs them.
+ * - exposureStats: how much of a shot is blown out or crushed, how
+ *   bright it is, and its ISO, to decide which extra frames to take.
  * - deviceTurns: clockwise quarter turns the phone is held at. The
  *   screen stays portrait, so this is the only way to know.
  * - cameraCapabilities: what Camera2 reports for each lens.
+ *
+ * A second channel streams the tilt for the level line, only while
+ * the level is on screen.
  *
  * Every failure, including running out of memory, comes back as a
  * channel error, and Dart then finishes the photo on its own.
@@ -43,8 +52,13 @@ class MainActivity : FlutterActivity() {
                         PhotoEngine.develop(developRequest(call))
                     }
                     "exposureStats" -> run(quick, result, "STATS_FAILED") {
-                        val stats = PhotoEngine.exposureStats(call.required("path"))
-                        mapOf("highlights" to stats.highlights, "shadows" to stats.shadows)
+                        val scene = PhotoEngine.scene(call.required("path"))
+                        buildMap {
+                            put("highlights", scene.exposure.highlights)
+                            put("shadows", scene.exposure.shadows)
+                            put("brightness", scene.brightness)
+                            scene.iso?.let { put("iso", it.toDouble()) }
+                        }
                     }
                     "deviceTurns" -> result.success(deviceTurns())
                     "cameraCapabilities" -> run(quick, result, "CAPABILITIES_FAILED") {
@@ -53,6 +67,8 @@ class MainActivity : FlutterActivity() {
                     else -> result.notImplemented()
                 }
             }
+        EventChannel(flutterEngine.dartExecutor.binaryMessenger, "$CHANNEL/tilt")
+            .setStreamHandler(Tilt(getSystemService(Context.SENSOR_SERVICE) as SensorManager))
     }
 
     override fun onResume() {
@@ -95,7 +111,6 @@ class MainActivity : FlutterActivity() {
         return PhotoEngine.Request(
             frames = frames,
             outPath = call.required("out"),
-            mode = if (call.argument<Boolean>("night") == true) MergeMode.NIGHT else MergeMode.HDR,
             aspect = call.argument<Double>("aspect"),
             turns = call.argument<Int>("turns") ?: 0,
             maxDim = call.required("maxDim"),
@@ -108,9 +123,22 @@ class MainActivity : FlutterActivity() {
                 lut = float("lut"),
                 tone = float("tone"),
                 sharpen = float("sharpen"),
+                denoise = call.argument<Boolean>("denoise") ?: true,
             ),
             frame = call.required("frame"),
+            room = ::framesThatFit,
+            version = packageManager.getPackageInfo(packageName, 0).versionName ?: "",
         )
+    }
+
+    /** Decoded frames live in native memory, so ask the system, not the Java heap. */
+    private fun framesThatFit(bytes: Long): Int {
+        val memory = ActivityManager.MemoryInfo()
+        (getSystemService(Context.ACTIVITY_SERVICE) as ActivityManager).getMemoryInfo(memory)
+        // The first frame is already decoded. Keep room for the result
+        // and for the frame border, and stay clear of the system limit.
+        val free = memory.availMem - memory.threshold - (150L shl 20)
+        return 1 + ((free / bytes) - 2).coerceIn(0, 16).toInt()
     }
 
     /** The plugin already corrects for the display rotation, so only the rest is reported. */
@@ -185,4 +213,37 @@ fun settleDegrees(last: Int, degrees: Int): Int {
     val nearest = ((degrees + 45) / 90 * 90) % 360
     val distance = Math.abs(degrees - nearest).let { minOf(it, 360 - it) }
     return if (distance <= 35) nearest else last
+}
+
+/** Streams how far the phone is turned, in clockwise degrees. */
+private class Tilt(private val sensors: SensorManager) : EventChannel.StreamHandler, SensorEventListener {
+    private var sink: EventChannel.EventSink? = null
+
+    override fun onListen(arguments: Any?, events: EventChannel.EventSink) {
+        val sensor = sensors.getDefaultSensor(Sensor.TYPE_GRAVITY) ?: sensors.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
+        if (sensor == null) {
+            events.endOfStream()
+            return
+        }
+        sink = events
+        sensors.registerListener(this, sensor, SensorManager.SENSOR_DELAY_UI)
+    }
+
+    override fun onCancel(arguments: Any?) {
+        sensors.unregisterListener(this)
+        sink = null
+    }
+
+    override fun onSensorChanged(event: SensorEvent) {
+        sink?.success(tiltDegrees(event.values[0], event.values[1], event.values[2]))
+    }
+
+    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+}
+
+/** Null when the phone points at the floor or the sky: there is no horizon then. */
+fun tiltDegrees(x: Float, y: Float, z: Float): Double? {
+    val across = Math.hypot(x.toDouble(), y.toDouble())
+    if (across < Math.abs(z) * 0.5 || across < 1) return null
+    return Math.toDegrees(Math.atan2(-x.toDouble(), y.toDouble()))
 }

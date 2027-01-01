@@ -844,12 +844,13 @@ Map<String, Object> nativeLook(
   double exposureAdjust = 0,
   double saturationAdjust = 0,
   double lutIntensity = 1.0,
+  bool grainEnabled = true,
 }) {
   final p = _params[filter]!;
   return {
     'matrix': livePreviewMatrix(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust),
     'vignette': p.vignette,
-    'grain': p.grain * 0.5,
+    'grain': grainEnabled ? p.grain * 0.5 : 0.0,
     'seed': filter.index + 1,
     'scanlines': filter == RetroFilter.vhsLook,
     'lut': lutIntensity.clamp(0.0, 1.0),

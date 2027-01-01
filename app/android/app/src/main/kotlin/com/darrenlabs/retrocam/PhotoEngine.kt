@@ -30,13 +30,12 @@ object PhotoEngine {
     private class BitmapRows(val bitmap: Bitmap) : PixelRows {
         override val width = bitmap.width
         override val height = bitmap.height
-        override fun read(y: Int, out: IntArray) = bitmap.getPixels(out, 0, width, 0, y, width, 1)
+        override fun read(x: Int, y: Int, w: Int, h: Int, out: IntArray) = bitmap.getPixels(out, 0, w, x, y, w, h)
     }
 
     class Request(
         val frames: List<String>,
         val outPath: String,
-        val mode: MergeMode,
         /** Width over height to crop to, in the upright viewfinder. Null keeps the full frame. */
         val aspect: Double?,
         /** Extra clockwise quarter turns, for a phone held sideways. */
@@ -45,15 +44,30 @@ object PhotoEngine {
         val look: Look,
         /** FrameKind name from filters.dart. */
         val frame: String,
+        /** Most frames that fit in memory right now, asked once per frame size in bytes. */
+        val room: (Long) -> Int = { Int.MAX_VALUE },
+        val version: String = "",
     )
 
-    fun exposureStats(path: String): ExposureStats {
+    /** What the camera measured about a scene, for deciding which extra frames to take. */
+    class Scene(val exposure: ExposureStats, val brightness: Double, val iso: Int?)
+
+    fun scene(path: String): Scene {
         val bitmap = decodeUpright(path, 1000)
         try {
-            return PhotoMath.exposureStats(BitmapRows(bitmap))
+            val rows = BitmapRows(bitmap)
+            val p = PhotoMath.proxy(rows)
+            return Scene(PhotoMath.exposureStats(p), p.data.average(), isoOf(path))
         } finally {
             bitmap.recycle()
         }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun isoOf(path: String): Int? = try {
+        ExifInterface(path).getAttributeInt(ExifInterface.TAG_ISO_SPEED_RATINGS, 0).takeIf { it > 0 }
+    } catch (_: IOException) {
+        null
     }
 
     /** Returns how many frames ended up in the photo. */
@@ -66,7 +80,11 @@ object PhotoEngine {
             val matched = mutableListOf<MatchedFrame>()
             if (request.frames.size > 1) {
                 val baseProxy = PhotoMath.proxy(baseRows)
+                val room = request.room(4L * base.width * base.height)
                 for (path in request.frames.drop(1)) {
+                    // Each frame stays decoded until the merge. On a phone
+                    // short of memory, fewer frames beat a closed app.
+                    if (matched.size + 2 > room) break
                     // One unreadable or unmatched extra frame never costs the photo.
                     val extra = try {
                         prepare(path, request)
@@ -75,7 +93,7 @@ object PhotoEngine {
                     } catch (_: OutOfMemoryError) {
                         break
                     }
-                    val match = PhotoMath.match(baseRows, BitmapRows(extra), request.mode, baseProxy)
+                    val match = PhotoMath.match(baseRows, BitmapRows(extra), baseProxy)
                     if (match == null) {
                         extra.recycle()
                     } else {
@@ -86,26 +104,37 @@ object PhotoEngine {
             }
             val out = Bitmap.createBitmap(base.width, base.height, Bitmap.Config.ARGB_8888)
             bitmaps.add(out)
-            PhotoMath.develop(
-                baseRows,
-                matched,
-                request.mode,
-                request.look,
-                { y, row -> out.setPixels(row, 0, out.width, 0, y, out.width, 1) },
-                threads = Runtime.getRuntime().availableProcessors().coerceIn(1, 4),
-            )
+            val noise = if (request.look.denoise) {
+                Denoise.measure(baseRows, matched.firstOrNull { it.same } ?: matched.firstOrNull(), isoOf(request.frames.first()))
+            } else {
+                null
+            }
+            val cores = Runtime.getRuntime().availableProcessors()
+            // Every thread needs about 25MB of Java heap.
+            val heap = (Runtime.getRuntime().maxMemory() / (48L shl 20)).toInt()
+            val sink = PixelSink { x, y, w, h, pixels -> out.setPixels(pixels, 0, w, x, y, w, h) }
+            val threads = min(cores, heap).coerceIn(1, 4)
+            if (noise == null) {
+                PhotoMath.develop(baseRows, matched, request.look, sink, threads)
+            } else {
+                PhotoMath.develop(baseRows, matched, request.look, sink, threads, noise)
+            }
             // Free the sources before the frame step allocates its canvas.
             for (b in bitmaps) if (b !== out) b.recycle()
             val framed = applyFrame(out, request.frame)
             if (framed !== out) bitmaps.add(framed)
-            writeJpeg(framed, request.outPath)
+            val note = String.format(
+                Locale.US, "Camellia %s, %d of %d frames averaged, %d for range, noise %.1f",
+                request.version, 1 + matched.count { it.same }, request.frames.size, matched.count { !it.same }, noise?.typical ?: 0f,
+            )
+            writeJpeg(framed, request.outPath, request.frames.first(), note)
             return matched.size + 1
         } finally {
             for (b in bitmaps) b.recycle()
         }
     }
 
-    private fun writeJpeg(bitmap: Bitmap, path: String) {
+    private fun writeJpeg(bitmap: Bitmap, path: String, original: String, note: String) {
         FileOutputStream(path).use { stream ->
             if (!bitmap.compress(Bitmap.CompressFormat.JPEG, 95, stream)) {
                 throw IOException("Could not encode photo")
@@ -118,10 +147,22 @@ object PhotoEngine {
             val now = SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US).format(Date())
             exif.setAttribute(ExifInterface.TAG_DATETIME, now)
             exif.setAttribute(ExifInterface.TAG_DATETIME_ORIGINAL, now)
+            // How it was taken, and how it was developed. Never where.
+            val source = ExifInterface(original)
+            for (tag in KEPT_TAGS) source.getAttribute(tag)?.let { exif.setAttribute(tag, it) }
+            exif.setAttribute(ExifInterface.TAG_SOFTWARE, note)
             exif.saveAttributes()
         } catch (_: IOException) {
         }
     }
+
+    @Suppress("DEPRECATION")
+    private val KEPT_TAGS = arrayOf(
+        ExifInterface.TAG_ISO_SPEED_RATINGS,
+        ExifInterface.TAG_EXPOSURE_TIME,
+        ExifInterface.TAG_F_NUMBER,
+        ExifInterface.TAG_FOCAL_LENGTH,
+    )
 
     /** Decode upright, then crop, scale and turn in one step. */
     private fun prepare(path: String, request: Request): Bitmap {

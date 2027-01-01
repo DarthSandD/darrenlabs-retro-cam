@@ -27,7 +27,7 @@ class PhotoEngineTest {
     @get:Rule
     val dir = TemporaryFolder()
 
-    private val look = Look(FloatArray(20).also { for (i in 0..3) it[i * 6] = 1f }, 0f, 0f, 1, false, 1f, 0f, 0f)
+    private val look = Look(FloatArray(20).also { for (i in 0..3) it[i * 6] = 1f }, 0f, 0f, 1, false, 1f, 0f, 0f, false)
 
     /**
      * What a phone sensor writes for an upright portrait shot: pixels
@@ -52,7 +52,7 @@ class PhotoEngineTest {
         val out = File(dir.root, "out.jpg")
         PhotoEngine.develop(
             PhotoEngine.Request(
-                listOf(sidewaysJpeg("in${System.nanoTime()}.jpg").path), out.path, MergeMode.HDR, aspect, turns, maxDim, look, frame,
+                listOf(sidewaysJpeg("in${System.nanoTime()}.jpg").path), out.path, aspect, turns, maxDim, look, frame,
             ),
         )
         return BitmapFactory.decodeFile(out.path)
@@ -119,10 +119,29 @@ class PhotoEngineTest {
         val broken = dir.newFile("broken.jpg").apply { writeText("not a photo") }
         val out = File(dir.root, "merged.jpg")
         val used = PhotoEngine.develop(
-            PhotoEngine.Request(listOf(base.path, broken.path), out.path, MergeMode.HDR, null, 0, 4000, look, "none"),
+            PhotoEngine.Request(listOf(base.path, broken.path), out.path, null, 0, 4000, look, "none"),
         )
         assertEquals(1, used)
         assertEquals(300, BitmapFactory.decodeFile(out.path).width)
         assertTrue(ExifInterface(out.path).getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL) != null)
+    }
+
+    /** The saved file says how it was made, so a bad photo can be explained later. */
+    @Test
+    fun savedPhotoKeepsIsoAndSaysHowManyFramesWereUsed() {
+        val frames = listOf("a.jpg", "b.jpg", "c.jpg").map { sidewaysJpeg(it).path }
+        ExifInterface(frames[0]).apply {
+            setAttribute("PhotographicSensitivity", "800")
+            setAttribute(ExifInterface.TAG_GPS_LATITUDE, "1/1,0/1,0/1")
+            saveAttributes()
+        }
+        assertEquals(800, PhotoEngine.scene(frames[0]).iso)
+        val out = File(dir.root, "burst.jpg")
+        assertEquals(3, PhotoEngine.develop(PhotoEngine.Request(frames, out.path, null, 0, 4000, look, "none", version = "1")))
+        val exif = ExifInterface(out.path)
+        assertTrue(exif.getAttribute(ExifInterface.TAG_SOFTWARE)!!.startsWith("Camellia 1, 3 of 3 frames averaged"))
+        assertEquals(null, exif.getAttribute(ExifInterface.TAG_GPS_LATITUDE))
+        // Short of memory: fewer frames, still a photo.
+        assertEquals(2, PhotoEngine.develop(PhotoEngine.Request(frames, out.path, null, 0, 4000, look, "none", room = { 2 })))
     }
 }

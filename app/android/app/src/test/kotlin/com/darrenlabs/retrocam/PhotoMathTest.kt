@@ -11,40 +11,43 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-private class ArrayRows(
+internal class ArrayRows(
     override val width: Int,
     override val height: Int,
     val pixels: IntArray,
 ) : PixelRows {
-    override fun read(y: Int, out: IntArray) = System.arraycopy(pixels, y * width, out, 0, width)
+    override fun read(x: Int, y: Int, w: Int, h: Int, out: IntArray) {
+        require(x >= 0 && y >= 0 && x + w <= width && y + h <= height) { "read outside the photo" }
+        for (i in 0 until h) System.arraycopy(pixels, (y + i) * width + x, out, i * w, w)
+    }
 }
 
-private fun grey(v: Double): Int {
+internal fun grey(v: Double): Int {
     val c = Math.round(v).toInt().coerceIn(0, 255)
     return (0xFF shl 24) or (c shl 16) or (c shl 8) or c
 }
 
-private fun rows(w: Int, h: Int, pixel: (Int, Int) -> Int) =
+internal fun rows(w: Int, h: Int, pixel: (Int, Int) -> Int) =
     ArrayRows(w, h, IntArray(w * h) { pixel(it % w, it / w) })
 
-private val Int.red get() = (this shr 16) and 0xFF
+internal val Int.red get() = (this shr 16) and 0xFF
 
-private val identity = FloatArray(20).also { for (i in 0..3) it[i * 6] = 1f }
+internal val identity = FloatArray(20).also { for (i in 0..3) it[i * 6] = 1f }
 
-private fun plain(tone: Float = 0f, sharpen: Float = 0f) =
-    Look(identity, 0f, 0f, 1, false, 1f, tone, sharpen)
+internal fun plain(tone: Float = 0f, sharpen: Float = 0f, denoise: Boolean = false) =
+    Look(identity, 0f, 0f, 1, false, 1f, tone, sharpen, denoise)
 
-private fun run(
+internal fun run(
     base: PixelRows,
     frames: List<MatchedFrame> = emptyList(),
-    mode: MergeMode = MergeMode.HDR,
     look: Look = plain(),
     threads: Int = 1,
+    iso: Int? = null,
 ): IntArray {
     val out = IntArray(base.width * base.height)
-    PhotoMath.develop(base, frames, mode, look, { y, row ->
-        System.arraycopy(row, 0, out, y * base.width, base.width)
-    }, threads)
+    PhotoMath.develop(base, frames, look, { x, y, w, h, px ->
+        for (i in 0 until h) System.arraycopy(px, i * w, out, (y + i) * base.width + x, w)
+    }, threads, Denoise.measure(base, frames.firstOrNull { it.same } ?: frames.firstOrNull(), iso))
     return out
 }
 
@@ -77,7 +80,7 @@ class PhotoMathTest {
         val base = shoot(0.0, noise = 1.5)
         for ((sx, sy) in listOf(7 to -5, -38 to 22, 61 to 45)) {
             for (ev in listOf(-1.5, 1.5)) {
-                val m = PhotoMath.match(base, shoot(ev, sx, sy, 1.5, 9), MergeMode.HDR)
+                val m = PhotoMath.match(base, shoot(ev, sx, sy, 1.5, 9))
                 assertNotNull("shift $sx,$sy at $ev EV", m)
                 assertEquals("dx at $ev EV", sx, m!!.dx)
                 assertEquals("dy at $ev EV", sy, m.dy)
@@ -96,7 +99,7 @@ class PhotoMathTest {
         val base = big(0.0, 0)
         val dark = big(-1.5, 180)
         val start = System.nanoTime()
-        val m = PhotoMath.match(base, dark, MergeMode.HDR)!!
+        val m = PhotoMath.match(base, dark)!!
         val ms = (System.nanoTime() - start) / 1_000_000
         println("match 12MP: $ms ms, shift ${m.dx},${m.dy}")
         assertTrue("shift ${m.dx},${m.dy}", abs(m.dx - 180) <= 5 && abs(m.dy - 180) <= 5)
@@ -104,17 +107,17 @@ class PhotoMathTest {
     }
 
     @Test
-    fun matchRejectsAnotherSceneAndAnExposureThatNeverChanged() {
+    fun matchRejectsAnotherSceneAndKeepsAnUnchangedExposureForAveraging() {
         val base = shoot(0.0)
         val other = rows(w, h) { x, y -> grey(128 + 110 * sin(x * 0.9 + y * y * 0.01)) }
-        assertNull(PhotoMath.match(base, other, MergeMode.HDR))
-        assertNull(PhotoMath.match(base, shoot(0.0, seed = 3), MergeMode.HDR))
+        assertNull(PhotoMath.match(base, other))
+        assertTrue(PhotoMath.match(base, shoot(0.0, seed = 3))!!.same)
     }
 
     @Test
     fun hdrBringsBackBlownHighlightsAndKeepsMidtones() {
         val base = shoot(0.0)
-        val m = PhotoMath.match(base, shoot(-1.5, 6, 3), MergeMode.HDR)!!
+        val m = PhotoMath.match(base, shoot(-1.5, 6, 3))!!
         val out = run(base, listOf(m))
         fun range(from: Int, until: Int, px: IntArray): Int {
             val v = (from until until).map { px[300 * w + it].red }
@@ -138,7 +141,7 @@ class PhotoMathTest {
         val blocked = rows(w, h) { x, y ->
             if (x in 720..770 && y in 200..300) grey(20.0) else dark.pixels[y * w + x]
         }
-        val m = PhotoMath.match(base, blocked, MergeMode.HDR)!!
+        val m = PhotoMath.match(base, blocked)!!
         val out = run(base, listOf(m))
         for (y in 205..295) for (x in 725..765) {
             assertTrue("ghost at $x,$y", out[y * w + x].red >= 250)
@@ -169,9 +172,9 @@ class PhotoMathTest {
         }
         val base = frame(1, 0, null)
         val frames = listOf(frame(2, 3, 300), frame(3, -4, 360), frame(4, 5, null)).map {
-            PhotoMath.match(base, it, MergeMode.NIGHT)!!
+            PhotoMath.match(base, it)!!
         }
-        val out = run(base, frames, MergeMode.NIGHT)
+        val out = run(base, frames)
         fun error(px: IntArray, xs: IntRange): Double {
             var sum = 0.0
             var n = 0
@@ -192,8 +195,8 @@ class PhotoMathTest {
     @Test
     fun bandsGiveTheSamePhotoAsOneThread() {
         val base = shoot(0.0, noise = 3.0)
-        val m = PhotoMath.match(base, shoot(-1.5, 9, 4, 3.0, 5), MergeMode.HDR)!!
-        val look = Look(identity, 0.3f, 5f, 3, true, 0.7f, 1f, 0.35f)
+        val m = PhotoMath.match(base, shoot(-1.5, 9, 4, 3.0, 5))!!
+        val look = Look(identity, 0.3f, 5f, 3, true, 0.7f, 1f, 0.35f, true)
         assertArrayEquals(
             run(base, listOf(m), look = look, threads = 1),
             run(base, listOf(m), look = look, threads = 4),
@@ -224,7 +227,7 @@ class PhotoMathTest {
 
     @Test
     fun exposureStatsSeeClippingAndCrushing() {
-        val s = PhotoMath.exposureStats(rows(400, 400) { x, _ -> grey(if (x < 100) 255.0 else if (x < 300) 120.0 else 5.0) })
+        val s = PhotoMath.exposureStats(PhotoMath.proxy(rows(400, 400) { x, _ -> grey(if (x < 100) 255.0 else if (x < 300) 120.0 else 5.0) }))
         assertEquals(0.25, s.highlights, 0.01)
         assertEquals(0.25, s.shadows, 0.01)
     }
@@ -242,7 +245,7 @@ class PhotoMathTest {
             val (head, pixels) = line.split("|")
             val f = head.trim().split(" ")
             val matrix = f[5].split(",").map { it.toFloat() }.toFloatArray()
-            val look = Look(matrix, f[1].toFloat(), f[2].toFloat(), f[3].toInt(), f[4] == "true", f[6].toFloat(), 0f, 0f)
+            val look = Look(matrix, f[1].toFloat(), f[2].toFloat(), f[3].toInt(), f[4] == "true", f[6].toFloat(), 0f, 0f, false)
             val src = rows(32, 24) { x, y ->
                 (0xFF shl 24) or ((x * 8) shl 16) or ((y * 10) shl 8) or ((x * y * 3) % 256)
             }
@@ -265,5 +268,14 @@ class PhotoMathTest {
         // Flat on a table, or halfway between two positions: no change.
         assertEquals(90, settleDegrees(90, -1))
         assertEquals(90, settleDegrees(90, 45))
+    }
+
+    @Test
+    fun tiltFollowsTheHorizon() {
+        assertEquals(0.0, tiltDegrees(0f, 9.8f, 0f)!!, 0.01)
+        // OrientationEventListener calls these 90 and 270 too.
+        assertEquals(90.0, tiltDegrees(-9.8f, 0f, 0f)!!, 0.01)
+        assertEquals(-90.0, tiltDegrees(9.8f, 0f, 0f)!!, 0.01)
+        assertNull(tiltDegrees(0.2f, 0.3f, 9.8f))
     }
 }

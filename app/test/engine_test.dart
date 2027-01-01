@@ -43,18 +43,53 @@ void main() {
     });
   });
 
-  group('HDR plan', () {
-    test('an even scene takes no extra frames', () {
-      expect(hdrOffsets((highlights: 0.001, shadows: 0.02), -2, 2), isEmpty);
+  group('capture plan', () {
+    List<double> plan(SceneStats? scene, {bool hdr = true, bool night = false, double range = 2}) =>
+        extraFrames(scene, hdr: hdr, night: night, minEv: -range, maxEv: range);
+
+    // The phone photo that v45 failed on: brightness 90 of 255, nothing
+    // blown out, nothing crushed. v45 planned no extra frames for it.
+    test('a dim room gets several frames, even with nothing clipped', () {
+      expect(plan(const SceneStats(highlights: 0, shadows: 0, brightness: 90)), [0, 0, 0]);
+      expect(plan(const SceneStats(highlights: 0, shadows: 0, brightness: 90, iso: 800)), [0, 0, 0]);
+      expect(plan(const SceneStats(highlights: 0, shadows: 0, brightness: 140, iso: 200)), [0, 0]);
     });
-    test('extra frames only for the end that is clipped', () {
-      expect(hdrOffsets((highlights: 0.05, shadows: 0.02), -2, 2), [-1.5]);
-      expect(hdrOffsets((highlights: 0.0, shadows: 0.3), -2, 2), [1.5]);
+    test('a dark subject in daylight is not mistaken for a dim room', () {
+      expect(plan(const SceneStats(highlights: 0, shadows: 0.02, brightness: 60, iso: 50)), isEmpty);
     });
-    test('without stats both are taken, within the phone range', () {
-      expect(hdrOffsets(null, -1, 1), [-1.0, 1.0]);
-      expect(hdrOffsets(null, 0, 0), isEmpty);
+    test('daylight takes extra frames only for the end that is clipped', () {
+      expect(plan(const SceneStats(highlights: 0.001, shadows: 0.02, brightness: 130, iso: 50)), isEmpty);
+      expect(plan(const SceneStats(highlights: 0.05, shadows: 0.02, brightness: 130, iso: 50)), [-1.5]);
+      expect(plan(const SceneStats(highlights: 0, shadows: 0.3, brightness: 130, iso: 50)), [1.5]);
     });
+    test('a lamp in a dim room gets both, but never a longer exposure', () {
+      expect(plan(const SceneStats(highlights: 0.02, shadows: 0.3, brightness: 80, iso: 1000)), [0, 0, 0, -1.5]);
+    });
+    test('night averages six frames, also with HDR off', () {
+      const scene = SceneStats(highlights: 0.02, shadows: 0.3, brightness: 40, iso: 2000);
+      expect(plan(scene, hdr: false, night: true), [0, 0, 0, 0, 0]);
+      expect(plan(scene, night: true), [0, 0, 0, 0, 0, -1.5]);
+    });
+    test('without stats, and within the range of the phone', () {
+      expect(plan(null, range: 1), [0, 0, -1]);
+      expect(plan(null, range: 0), [0, 0]);
+      expect(plan(null, hdr: false), isEmpty);
+    });
+  });
+
+  test('zoom chips light up at the last stop reached', () {
+    const presets = [0.6, 1.0, 2.0, 5.0];
+    expect([0.6, 0.9, 1.0, 2.4, 9.0].map((z) => activeZoomPreset(presets, z)), [0, 0, 1, 2, 3]);
+    expect(zoomLabel(0.6), '.6');
+    expect(zoomLabel(2, active: true), '2\u00D7');
+    expect(zoomLabel(2.44, active: true), '2.4\u00D7');
+  });
+
+  test('level works upright and on both sides', () {
+    expect(offLevel(3), 3);
+    expect(offLevel(-88), 2);
+    expect(offLevel(91.5), 1.5);
+    expect(offLevel(179), -1);
   });
 
   test('a failed job does not stop the queue', () async {
@@ -80,7 +115,7 @@ void main() {
     test('out of memory on the native side falls back instead of failing', () async {
       answer((_) async => throw PlatformException(code: 'DEVELOP_FAILED', message: 'java.lang.OutOfMemoryError'));
       expect(await nativeDevelop(['/a.jpg'], '/nowhere/out.jpg', const PhotoSettings(filter: RetroFilter.ccd2000)), isFalse);
-      expect(await nativeExposureStats('/a.jpg'), isNull);
+      expect(await nativeSceneStats('/a.jpg'), isNull);
       expect(await nativeDeviceTurns(), 0);
     });
 
@@ -93,13 +128,15 @@ void main() {
       final dir = await Directory.systemTemp.createTemp('camellia');
       addTearDown(() => dir.delete(recursive: true));
       final out = File('${dir.path}/out.jpg')..writeAsBytesSync([1]);
-      const settings = PhotoSettings(filter: RetroFilter.instantMini, aspect: 0.75, quarterTurns: 1, night: true, lut: 0.5);
+      const settings = PhotoSettings(filter: RetroFilter.instantMini, aspect: 0.75, quarterTurns: 1, night: true, lut: 0.5, grain: false);
       expect(await nativeDevelop(['/a.jpg', '/b.jpg'], out.path, settings), isTrue);
       final args = seen!.arguments as Map;
       expect(args['frames'], ['/a.jpg', '/b.jpg']);
       expect(args['matrix'], hasLength(20));
       expect(args['frame'], 'instant');
-      expect(args['night'], true);
+      expect(args['tone'], 1.5);
+      expect(args['grain'], 0.0);
+      expect(args['denoise'], true);
       expect(args['turns'], 1);
       expect(args['lut'], 0.5);
     });
