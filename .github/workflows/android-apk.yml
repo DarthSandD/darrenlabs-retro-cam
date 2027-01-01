@@ -9,6 +9,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      # A stable key is what lets a new APK install over the last one.
+      # Without it the APK could only be installed after an uninstall,
+      # which deletes the Album, so the run stops here, before any work.
+      # Needs four repository secrets: CAMELLIA_KEYSTORE_BASE64,
+      # CAMELLIA_KEYSTORE_PASSWORD, CAMELLIA_KEY_ALIAS, CAMELLIA_KEY_PASSWORD.
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.CAMELLIA_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.CAMELLIA_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.CAMELLIA_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.CAMELLIA_KEY_PASSWORD }}
+        run: |
+          missing=""
+          for name in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then missing="$missing CAMELLIA_$name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::error title=Signing key missing::Repository secrets not set:$missing. Nothing was built."
+            exit 1
+          fi
+          echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/camellia.jks"
+          echo "CAMELLIA_KEYSTORE_PATH=$RUNNER_TEMP/camellia.jks" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -26,19 +48,6 @@ jobs:
       - name: Test
         working-directory: app
         run: flutter test
-      # A stable key is what lets a new APK install over the last one.
-      # Needs four repository secrets: CAMELLIA_KEYSTORE_BASE64,
-      # CAMELLIA_KEYSTORE_PASSWORD, CAMELLIA_KEY_ALIAS, CAMELLIA_KEY_PASSWORD.
-      - name: Prepare signing key
-        env:
-          KEYSTORE_BASE64: ${{ secrets.CAMELLIA_KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$KEYSTORE_BASE64" ]; then
-            echo "::warning title=Throwaway signing key::No signing secrets set. This APK cannot update an installed Camellia. Installing it needs an uninstall, which deletes the Album."
-          else
-            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/camellia.jks"
-            echo "CAMELLIA_KEYSTORE_PATH=$RUNNER_TEMP/camellia.jks" >> "$GITHUB_ENV"
-          fi
       - name: Build release APK
         working-directory: app
         env:

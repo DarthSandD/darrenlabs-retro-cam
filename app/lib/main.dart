@@ -1797,7 +1797,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       children: [
         RoundButton(
           label: 'Album',
-          onTap: _recording ? null : () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())),
+          onTap: _recording
+              ? null
+              : () async {
+                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()));
+                  // The newest photo may have been deleted there.
+                  await _loadLatest();
+                },
           onLongPress: _recording ? null : _importPhoto,
           child: latest == null || latest.path.endsWith('.mp4')
               ? Icon(latest == null ? Icons.photo_library_outlined : Icons.play_arrow_rounded, color: kInk, size: 24)
@@ -2816,6 +2822,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
+          ListTile(title: Text('v46 - Cleaner photos, new viewfinder'), subtitle: Text('Photos in dim rooms are much cleaner: Camellia takes several frames, lines them up, and removes noise before it adds film grain. Hold still until the ring around the shutter is full. Night Mode uses six frames. The viewfinder is new: a larger picture, zoom stops, a level line, quick switches on top, and every control in one sheet, with a Grain switch and a 10 second timer. Your cameras are one tap to the left of the shutter.')),
           ListTile(title: Text('v45 - Faster, cleaner, safer'), subtitle: Text('Photos save in the background, so the shutter is ready again right away. HDR takes extra frames only when a scene needs them and ignores things that moved. Night Mode now combines four frames for less noise. Photos taken with the phone held sideways are saved the right way up, and saved videos match their preview.')),
           ListTile(title: Text('v44 - Aligned HDR'), subtitle: Text('HDR frames are aligned before they are combined, so hand shake no longer blurs edges.')),
           ListTile(title: Text('v43 - Smoother still'), subtitle: Text('Faster photo saves and a smoother viewfinder and filter strip.')),

@@ -238,6 +238,36 @@ Built whole screen to Darren's exact iPhone Styles screenshot (two phones: contr
 - Slider cropped: the old _LutIntensityBar was a 16px container with a 24px knob at top -4, so the Stack clipped the knob top and bottom. Now the bar is a 28px container with the 16px bar centred inside it and the 24px knob fully inside (top 2 to 26), with Clip.none, plus 16px padding below the slider in Styles so it is not tight to the home bar.
 - Verified: analyze clean, 9 tests passed. Screenshots in screenshots-v17/ (test theme also set to Inter, so the shots show the real font).
 
+## v46 - Clean low-light photos, viewfinder after Darren's reference
+
+Phone verdict on v45 (Darren, S23 Ultra, a wall photo taken indoors in the evening): the photo is full of noise and the HDR does nothing for it. And the viewfinder is lacking something: it should look like the reference picture he sent, a clean full-width camera screen with one sheet of round controls.
+
+Why the photo was noisy. (1) It was almost certainly a single frame. v45 took extra frames only when a scene was blown out or crushed, and this wall was neither: brightness in the screenshot runs from 44 to 127, with an average near 90. That was a v45 design mistake. Noise does not come from clipping, it comes from a sensor turned up in dim light. (2) There was no noise removal at all. (3) The tone curve lifted dark areas, noise included, and the sharpening that followed only ignored differences under 3 levels, so it picked the noise out. (4) Night Mode and HDR judged movement by fixed limits, so noisy pixels counted as movement and were left out of the average. This is read from the code and a screenshot, not from the original file.
+
+Capture plan. extraFrames in camera_engine.dart now asks about noise first. From ISO 125 it takes two more frames of the same exposure, from ISO 400 three, and without an ISO it goes by brightness. A darker frame is added only for blown highlights, a brighter one only in daylight. Night Mode averages six frames. The shutter ring fills while frames are taken and the screen says Hold still.
+
+Merge. Every frame is sorted by its measured exposure, so a frame whose exposure change did not take effect is averaged instead of thrown away. A grid of local corrections handles the small turn of a hand, so the corners are as clean as the centre. Movement is judged against the measured noise of that photo.
+
+Noise removal, Denoise.kt. Noise is measured from the photo itself, per brightness and per detail size, with a ceiling that follows the ISO so fabric and grass in daylight are not mistaken for it. Brightness and colour are cleaned separately, colour more strongly, and smoothing stops at edges. Areas where frames had to be left out get more cleaning. The order is merge, clean, tone, sharpen, film colour, grain. Sharpening now fades out at the measured noise. Imported photos are not cleaned.
+
+Measured on a made-up dim wall with phone-like noise (LowLightTest), as error against the clean original: v45 7.3, v46 with one frame 3.4, v46 with four frames 2.7. Mortar lines and leaf edges keep 0.88 and 0.91 of their contrast. 12 megapixels with four frames take about 5 seconds on a 4-core desktop, in the background.
+
+Saved photos now carry ISO, shutter time and aperture, and a short note in the Software field: how many frames were averaged and how much noise was found. No location. With an original file we can now tell what happened.
+
+The small triangle in the wall photo. Nothing in the app can draw a coloured shape like that. A straight slit runs into it from the left and the same orange shows under a second tear in the corner, so it is very likely torn wallpaper. mergingNeverInventsAColour guards against the merge ever doing it.
+
+Viewfinder, against the reference. Same: full-width picture with hairline grid and level line, a short top row with the format label and quick switches, zoom stops over the picture with the active one in yellow, one large white shutter with a round button on each side, the newest photo at the bottom left, VIDEO and PHOTO in a pill, camera switch at the bottom right, and a glass sheet with three columns of round controls, yellow when on. All drawing is our own or from the Material set, the font is Inter.
+
+Mapped to what Camellia has: the button left of the shutter is the chosen camera and opens the strip with all 39. The sheet holds Flash, HDR, Grain, Timer (3 or 10 seconds), Exposure, Styles (the pad and the palette strength), Aspect, Night Mode, Grid, Level, Lenses, Import, and Restart camera. Collage, What is new and hidden cameras are behind All cameras. New and real: the level line (gravity sensor, on only while visible), the Grain switch for photos and videos, the 10 second timer, camera switch on one button. Left out, because Camellia has nothing behind them: Depth, Live, a third mode, and a format choice (photos are always JPEG, so the label only says so). In video mode the controls that videos ignore are dimmed, and the picture shows the 9:16 that videos have.
+
+CI. A missing signing secret now stops the run before anything is built. Signing itself is unchanged.
+
+Verified, Flutter 3.47.7: analyze clean, 83 Flutter tests, 27 native tests. viewfinder_test.dart runs the real screen against a stand-in camera: a dim room takes four frames and hands all four to the engine, every control changes something, and nothing overflows from 320 to 800 wide or with large text. Screens were rendered and looked at. Not verified in this round: a release APK, because the machine had no access to the Android SDK download. In its place, the Dart code was compiled for arm64 in release mode, the Kotlin code was compiled against the Android 15 API and the Flutter engine, and the native tests ran outside Gradle's Android build with stand-ins for the androidx test classes. The signed CI run has to build the APK and repeat the native tests.
+
+Not the same as Samsung, Google or Apple. Those cameras merge raw sensor data with tuning for the exact sensor. Camellia merges finished JPEGs, after the phone has already smeared some of the noise into them. Next steps with the most to gain: Samsung's own HDR and Night modes through CameraX Extensions, and asking the camera for its high quality noise reduction. Both need a changed camera plugin.
+
+Phone test list: (1) the same wall, same light, HDR on: clean when zoomed in, and no ghosting. (2) The same with Grain off. (3) The same in Night Mode. (4) How long Hold still lasts, and how long until the photo is in the Album. (5) Someone walking through a dim room. (6) A daylight photo: as sharp as v45, one frame. (7) Preview is not black, back and front, in every ratio. (8) Level line turns the right way, upright and sideways. (9) The sheet over the live picture is easy to read. (10) Video against its preview. Please send original files, not screenshots.
+
 ## v45 - Engine audit: one native pipeline, safer saves, correct rotation
 
 Scope: a full audit of the app, the native code, the tests, and CI, then fixes in order of severity. Nothing here is phone-proven. It is proven by analyze, tests, and a local release build only. The phone test list is at the end of this entry.
