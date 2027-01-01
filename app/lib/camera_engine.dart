@@ -21,6 +21,7 @@ class PhotoSettings {
     this.night = false,
     this.grain = true,
     this.denoise = true,
+    this.small = false,
   });
   final RetroFilter filter;
   final double temp;
@@ -37,6 +38,13 @@ class PhotoSettings {
 
   /// Off for imports: they come from anywhere, already finished.
   final bool denoise;
+
+  /// The smaller of the two photo sizes.
+  final bool small;
+
+  /// Longest edge of the saved photo: 4000 by 3000 is 12 megapixels,
+  /// 2000 by 1500 is 3.
+  int get maxDim => small ? 2000 : 4000;
 
   /// Night shots average several frames, so their shadows are clean
   /// enough to lift further.
@@ -55,7 +63,7 @@ Future<bool> nativeDevelop(List<String> frames, String outPath, PhotoSettings s)
       'out': outPath,
       'aspect': s.aspect,
       'turns': s.quarterTurns,
-      'maxDim': 4000,
+      'maxDim': s.maxDim,
       'tone': s.tone,
       'sharpen': 0.35,
       'denoise': s.denoise,

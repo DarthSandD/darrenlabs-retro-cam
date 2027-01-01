@@ -99,20 +99,81 @@ void main() {
     });
   });
 
+  testWidgets('the small format saves a smaller photo', (t) async {
+    await open(t);
+    await tap(t, shutter);
+    await tap(t, find.text('JPEG'));
+    await tap(t, shutter);
+    expect(phone.developed.map((d) => d['maxDim']), [4000, 2000]);
+  });
+
+  group('automatic flash', () {
+    testWidgets('a dim room gets one photo, or the flash would fire four times', (t) async {
+      phone.scene = {'highlights': 0, 'shadows': 0, 'brightness': 90, 'iso': 800};
+      await open(t);
+      await tap(t, find.byTooltip('Flash'));
+      phone.log.clear();
+      await tap(t, shutter);
+      expect(phone.log, ['shot', 'stats']);
+    });
+
+    testWidgets('a bright scene still gets its HDR frame', (t) async {
+      phone.scene = {'highlights': 0.1, 'shadows': 0, 'brightness': 150, 'iso': 50};
+      await open(t);
+      await tap(t, find.byTooltip('Flash'));
+      await tap(t, shutter);
+      expect(phone.developed.single['frames'], hasLength(2));
+    });
+
+    testWidgets('Night Mode goes without it and keeps its six frames', (t) async {
+      await open(t);
+      await tap(t, find.byTooltip('Flash'));
+      await tap(t, find.text('NIGHT'));
+      expect(phone.log.last, 'flash off');
+      await tap(t, shutter);
+      expect(phone.developed.single['frames'], hasLength(6));
+    });
+
+    testWidgets('videos do not know it', (t) async {
+      await open(t);
+      await tap(t, find.byTooltip('Flash'));
+      await tap(t, find.text('VIDEO'));
+      expect(phone.log.last, 'flash off');
+      await tap(t, find.byTooltip('Flash'));
+      expect(phone.log.last, 'flash torch');
+    });
+  });
+
+  testWidgets('import is in the Album', (t) async {
+    await open(t);
+    await tap(t, find.byTooltip('Album'));
+    expect(find.byTooltip('Import photo'), findsOneWidget);
+  });
+
   testWidgets('every control does something', (t) async {
     await open(t);
     await tap(t, find.byTooltip('Controls'));
-    for (final label in ['FLASH', 'HDR', 'GRAIN', 'TIMER', 'NIGHT MODE', 'GRID', 'LEVEL']) {
+    final flash = <String>[];
+    for (var i = 0; i < 3; i++) {
+      await tap(t, control('FLASH'));
+      flash.add('${state(t, 'FLASH').value}, ${phone.log.last}');
+    }
+    expect(flash, ['Automatic, flash auto', 'On, flash torch', 'Off, flash off']);
+
+    for (final label in ['HDR', 'GRAIN', 'TIMER', 'NIGHT MODE', 'GRID', 'LEVEL']) {
       final before = state(t, label).active;
       await tap(t, control(label));
       expect(state(t, label).active, !before, reason: label);
     }
-    expect(phone.log.last, 'flash torch');
     expect(find.byType(GridLines), findsNothing);
     expect(find.byType(LevelLine), findsNothing);
     expect(state(t, 'TIMER').value, '3 seconds');
     await tap(t, control('TIMER'));
     expect(state(t, 'TIMER').value, '10 seconds');
+
+    expect(find.text('12'), findsNWidgets(2), reason: 'in the top row and in the sheet');
+    await tap(t, control('FORMAT'));
+    expect(find.text('3'), findsNWidgets(3), reason: 'and the 3x zoom stop');
 
     final ratios = <String>{};
     for (var i = 0; i < 5; i++) {
@@ -137,26 +198,44 @@ void main() {
 
     await tap(t, control('LENSES'));
     expect(find.textContaining('In use:'), findsOneWidget);
+    await tap(t, find.text('Restart camera'));
+    expect(phone.log.where((l) => l == 'open 0'), hasLength(2));
   });
 
   testWidgets('controls that videos ignore are off in video mode', (t) async {
     await open(t);
     await tap(t, find.text('VIDEO'));
-    expect(find.text('VHS TAPE'), findsOneWidget);
+    expect(find.text('MP4'), findsOneWidget);
     await tap(t, find.byTooltip('Controls'));
     final off = {for (final c in t.widgetList<SheetControl>(find.byType(SheetControl))) if (!c.enabled) c.label};
-    expect(off, {'HDR', 'TIMER', 'ASPECT', 'NIGHT MODE'});
+    expect(off, {'HDR', 'TIMER', 'ASPECT', 'NIGHT MODE', 'FORMAT'});
     await t.tap(control('NIGHT MODE'), warnIfMissed: false);
     await settle(t);
     expect(state(t, 'NIGHT MODE').active, false);
   });
 
+  testWidgets('NIGHT in the mode row is the same Night Mode as everywhere', (t) async {
+    await open(t);
+    await tap(t, find.text('NIGHT'));
+    await tap(t, find.byTooltip('Controls'));
+    expect(state(t, 'NIGHT MODE').active, true);
+    await tap(t, control('NIGHT MODE'));
+    expect(t.widget<ModeSwitch>(find.byType(ModeSwitch)).mode, ShootMode.photo);
+    await tap(t, control('NIGHT MODE'));
+    await t.tapAt(const Offset(190, 90));
+    await settle(t);
+    await tap(t, find.text('PHOTO'));
+    await tap(t, shutter);
+    expect(phone.developed.single['tone'], 1.0);
+  });
+
   testWidgets('cameras are one tap away', (t) async {
     await open(t);
-    expect(find.text('CLASSIC SLR'), findsOneWidget);
+    expect(find.text('Classic SLR'), findsNothing);
     await tap(t, find.byTooltip('Cameras'));
     await tap(t, find.text('Slide 35'));
-    expect(find.text('SLIDE 35'), findsOneWidget);
+    await tap(t, shutter);
+    expect(phone.developed.single['seed'], RetroFilter.slide35.index + 1);
     await tap(t, find.text('All cameras'));
     expect(find.text('Vintage 135'), findsOneWidget);
     for (final tip in ['Collage', 'What is new', 'Album']) {

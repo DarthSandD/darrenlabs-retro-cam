@@ -869,7 +869,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   List<CameraDescription> _cameras = [];
   CameraController? _controller;
   int _cameraIndex = 0;
-  bool _flash = false;
+  FlashMode _flash = FlashMode.off;
+
+  /// Saved photos of up to 3 instead of up to 12 megapixels.
+  bool _small = false;
   int _timerSeconds = 0;
   bool _grid = true;
   bool _level = true;
@@ -929,7 +932,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     // moment as the camera, competing for isolates while the preview
     // was trying to come up. Defer them past the first frame.
     WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted) _thumbTimer = Timer(const Duration(milliseconds: 500), _loadThumbs);
+      if (!mounted) return;
+      // Which camera is loaded, once. After that only when it changes.
+      _showNotice(_filter.label);
+      _thumbTimer = Timer(const Duration(milliseconds: 500), _loadThumbs);
     });
   }
 
@@ -957,7 +963,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<void> _reviveCamera() async {
     try {
       if (_controller != null) {
-        if (_flash) await _applyFlash(_controller!);
+        if (_flash != FlashMode.off) await _applyFlash(_controller!);
       } else if (_error != null && !_initializing && await Permission.camera.isGranted) {
         await _initCamera();
       }
@@ -969,7 +975,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   /// turn it on, so the light stayed dark after a lens switch.
   Future<void> _applyFlash(CameraController controller) async {
     await controller.setFlashMode(FlashMode.off);
-    if (_flash) await controller.setFlashMode(FlashMode.torch);
+    if (_flash != FlashMode.off) await controller.setFlashMode(_flash);
   }
 
   Future<void> _loadThumbs() async {
@@ -1180,32 +1186,48 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     if (_showMenu) _setMenu(false);
   }
 
-  void _setVideoMode(bool video) {
-    if (_recording || _busy || _countdown > 0 || video == _videoMode) return;
+  ShootMode get _mode => _videoMode ? ShootMode.video : (_nightMode ? ShootMode.night : ShootMode.photo);
+
+  void _setMode(ShootMode mode) {
+    if (_recording || _busy || _countdown > 0 || mode == _mode) return;
+    final video = mode == ShootMode.video;
+    if (!video && _nightMode != (mode == ShootMode.night)) _toggleNight();
     setState(() {
       _videoMode = video;
       if (video && _filter.category != 'Video looks') _filter = RetroFilter.vhsLook;
       if (!video && _filter.category == 'Video looks') _filter = RetroFilter.classicSLR;
     });
+    if (video && _flash == FlashMode.auto) _setFlash(FlashMode.off);
   }
 
-  Future<void> _toggleFlash() async {
-    setState(() => _flash = !_flash);
+  /// Off, automatic, always on. Automatic fires with a single photo in
+  /// the dark, so videos and Night Mode only know off and on.
+  Future<void> _cycleFlash() => _setFlash(switch (_flash) {
+        FlashMode.off when _mode == ShootMode.photo => FlashMode.auto,
+        FlashMode.off || FlashMode.auto => FlashMode.torch,
+        _ => FlashMode.off,
+      });
+
+  Future<void> _setFlash(FlashMode mode) async {
+    setState(() => _flash = mode);
     try {
       if (_controller != null) await _applyFlash(_controller!);
     } catch (e) {
-      if (mounted) setState(() => _flash = false);
+      if (mounted) setState(() => _flash = FlashMode.off);
       _showMessage('This camera has no light');
     }
   }
 
-  void _toggleNight() => setState(() {
-        _nightMode = !_nightMode;
-        // Night photos come out a little brighter, unless the exposure
-        // was already set by hand.
-        if (_nightMode && _exposure == 0) _exposure = _nightExposure;
-        if (!_nightMode && _exposure == _nightExposure) _exposure = 0;
-      });
+  void _toggleNight() {
+    setState(() {
+      _nightMode = !_nightMode;
+      // Night photos come out a little brighter, unless the exposure was
+      // already set by hand.
+      if (_nightMode && _exposure == 0) _exposure = _nightExposure;
+      if (!_nightMode && _exposure == _nightExposure) _exposure = 0;
+    });
+    if (_nightMode && _flash == FlashMode.auto) _setFlash(FlashMode.off);
+  }
 
   static const double _nightExposure = 0.3;
 
@@ -1253,6 +1275,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         quarterTurns: quarterTurns,
         night: _nightMode,
         grain: _grain,
+        small: _small,
       );
 
   /// Quarter turns to apply to a shot. The front camera looks the other
@@ -1440,6 +1463,16 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                       ),
                   ],
                 ),
+                const SizedBox(height: 12),
+                TextButton.icon(
+                  style: TextButton.styleFrom(foregroundColor: kInk, minimumSize: const Size(0, kTouch), padding: EdgeInsets.zero),
+                  icon: const Icon(Icons.restart_alt_rounded, size: 20),
+                  label: const Text('Restart camera'),
+                  onPressed: () {
+                    Navigator.of(sheetContext).pop();
+                    _restartCamera();
+                  },
+                ),
               ],
             ),
           ),
@@ -1511,9 +1544,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   Future<List<String>> _takeFrames(CameraController controller, {required bool night}) async {
     final frames = [(await controller.takePicture()).path];
     if (!night && !_hdrEnabled) return frames;
+    final flashMayFire = _flash == FlashMode.auto;
     var ev = 0.0;
     try {
-      final scene = _hdrEnabled ? await nativeSceneStats(frames.first) : null;
+      final scene = _hdrEnabled || flashMayFire ? await nativeSceneStats(frames.first) : null;
+      // A photo with flash cannot be averaged with others: the flash
+      // would go off for every one of them.
+      if (flashMayFire && (scene?.iso ?? 1000) >= 125) return frames;
       final extra = extraFrames(scene, hdr: _hdrEnabled, night: night, minEv: _minExposureOffset, maxEv: _maxExposureOffset);
       for (final (i, offset) in extra.indexed) {
         if (!mounted) break;
@@ -1554,7 +1591,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         await tmp.rename(dest.path);
       } else {
         if (await tmp.exists()) await tmp.delete();
-        final bytes = await capImageBytes(await File(frames.first).readAsBytes());
+        final bytes = await capImageBytes(await File(frames.first).readAsBytes(), maxDim: settings.maxDim);
         await writeFileAtomically(dest, await compute(captureIsolateJob, (bytes: bytes, settings: settings)));
       }
       albumRevision.value++;
@@ -1574,7 +1611,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       if (picked == null || !mounted) return;
       // Same path as a capture, without a crop. Both engines bound the
       // size while decoding, so a 200MP gallery photo is safe.
-      final settings = PhotoSettings(filter: _filter, temp: _temp, tint: _tint, exposure: _exposure, saturation: _saturationAdjust, lut: _lutIntensity, grain: _grain, denoise: false);
+      final settings = PhotoSettings(filter: _filter, temp: _temp, tint: _tint, exposure: _exposure, saturation: _saturationAdjust, lut: _lutIntensity, grain: _grain, denoise: false, small: _small);
       unawaited(_trackSave(_photoQueue.add(() => _savePhoto([picked.path], settings))));
     } catch (e) {
       if (mounted) {
@@ -1635,7 +1672,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                     _initCamera();
                   }
                 },
-                child: Text(_permissionPermanentlyDenied ? 'Open Settings' : 'Grant permission'),
+                child: Text(_permissionPermanentlyDenied ? 'Open Settings' : (_error!.contains('permission') ? 'Grant permission' : 'Restart camera')),
               ),
             ],
           ),
@@ -1705,47 +1742,58 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
   }
 
-  /// Film name and format, then the switches worth a glance before a
-  /// shot. Yellow is on.
+  /// File format, then the switches worth a glance before a shot.
   Widget _topBar(String aspectLabel) {
-    Widget quick(String tip, IconData icon, bool on, VoidCallback? onTap, {double size = 23}) => IconButton(
+    Widget quick(String tip, Widget icon, VoidCallback? onTap) => IconButton(
           tooltip: tip,
-          isSelected: on,
-          constraints: const BoxConstraints.tightFor(width: 46, height: kTouch),
+          constraints: const BoxConstraints.tightFor(width: 44, height: kTouch),
           padding: EdgeInsets.zero,
-          icon: Icon(icon, size: size, color: on ? kActive : kInk),
+          icon: icon,
           onPressed: onTap,
         );
-    return SizedBox(
-      height: _topBarHeight,
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Flexible(
-            child: GestureDetector(
-              behavior: HitTestBehavior.opaque,
-              onTap: () => _togglePanel(_Panel.films),
-              child: Padding(
-                padding: const EdgeInsets.only(left: 16, right: 10),
-                child: Column(
-                  mainAxisSize: MainAxisSize.min,
-                  children: [
-                    FittedBox(fit: BoxFit.scaleDown, child: Text(_filter.label.toUpperCase(), maxLines: 1, style: const TextStyle(color: kInk, fontSize: 14.5, height: 1.25, letterSpacing: 0.6, fontWeight: FontWeight.w600))),
-                    Text('$aspectLabel  ${_videoMode ? 'MP4' : 'JPEG'}', style: const TextStyle(color: Colors.white70, fontSize: 11, height: 1.35, letterSpacing: 0.4, fontWeight: FontWeight.w500)),
-                  ],
-                ),
-              ),
+    const size = 20.0;
+    return Row(
+      mainAxisAlignment: MainAxisAlignment.center,
+      children: [
+        Semantics(
+          button: !_videoMode,
+          label: _videoMode ? 'Video, 9 by 16' : 'Format, JPEG, up to ${_small ? 3 : 12} megapixels',
+          excludeSemantics: true,
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _videoMode || _busy ? null : _toggleFormat,
+            child: SizedBox(
+              width: 64,
+              height: kTouch,
+              child: Center(child: _videoMode ? FormatLabel(type: 'MP4', detail: aspectLabel) : FormatLabel(type: 'JPEG', detail: _small ? '3' : '12')),
             ),
           ),
-          quick('Flash', _flash ? Icons.flash_on_rounded : Icons.flash_off_rounded, _flash, _toggleFlash),
-          if (!_videoMode) ...[
-            quick('HDR', _hdrEnabled ? Icons.hdr_on_rounded : Icons.hdr_off_rounded, _hdrEnabled, _busy ? null : () => setState(() => _hdrEnabled = !_hdrEnabled), size: 30),
-            quick('Night Mode', _nightMode ? Icons.bedtime_rounded : Icons.bedtime_outlined, _nightMode, _busy ? null : _toggleNight),
-            if (_timerSeconds > 0) quick('Timer', _timerSeconds == 3 ? Icons.timer_3_rounded : Icons.timer_10_rounded, true, _busy ? null : _cycleTimer),
-          ],
+        ),
+        quick('Flash', _flashIcon(size, _flash == FlashMode.torch ? kActive : kInk), _busy ? null : _cycleFlash),
+        if (!_videoMode) ...[
+          quick('HDR', HdrGlyph(on: _hdrEnabled, size: 25), _busy ? null : () => setState(() => _hdrEnabled = !_hdrEnabled)),
+          quick('Night Mode', GlyphIcon(Glyph.night, size: size, color: _nightMode ? kActive : kInk), _busy ? null : _toggleNight),
+          if (_timerSeconds > 0) quick('Timer', _timerIcon(size + 1, kActive), _busy ? null : _cycleTimer),
         ],
-      ),
+      ],
     );
+  }
+
+  Widget _flashIcon(double size, Color color) => GlyphIcon(_flash == FlashMode.off ? Glyph.flashOff : Glyph.flash, size: size, color: color, auto: _flash == FlashMode.auto);
+
+  Widget _timerIcon(double size, Color color) => _timerSeconds == 0
+      ? GlyphIcon(Glyph.timer, size: size, color: color)
+      : Container(
+          width: size * 0.8,
+          height: size * 0.8,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(shape: BoxShape.circle, border: Border.all(color: color, width: 1.4)),
+          child: Text('$_timerSeconds', textScaler: TextScaler.noScaling, style: TextStyle(color: color, fontSize: size * 0.4, height: 1, fontWeight: FontWeight.w400)),
+        );
+
+  void _toggleFormat() {
+    setState(() => _small = !_small);
+    _showNotice(_small ? 'Photos up to 3 MP' : 'Photos up to 12 MP');
   }
 
   void _cycleTimer() => setState(() => _timerSeconds = switch (_timerSeconds) { 0 => 3, 3 => 10, _ => 0 });
@@ -1764,21 +1812,21 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
           animation: _shutterController,
           builder: (context, child) => Transform.scale(scale: _shutterController.value, child: child),
           child: SizedBox.square(
-            dimension: 80,
+            dimension: 76,
             child: Stack(
               alignment: Alignment.center,
               children: [
-                Container(decoration: BoxDecoration(shape: BoxShape.circle, color: Colors.black.withValues(alpha: 0.35), border: Border.all(color: Colors.white.withValues(alpha: 0.35), width: 3))),
+                Container(decoration: BoxDecoration(shape: BoxShape.circle, color: const Color(0xFF232324), border: Border.all(color: Colors.white.withValues(alpha: 0.38), width: 0.8))),
                 // Fills up while several frames are taken.
                 if (_busy && !_recording)
-                  Positioned.fill(child: Padding(padding: const EdgeInsets.all(1.5), child: CircularProgressIndicator(strokeWidth: 3, color: kActive, value: burst == null ? null : burst.$1 / burst.$2))),
+                  Positioned.fill(child: Padding(padding: const EdgeInsets.all(1.8), child: CircularProgressIndicator(strokeWidth: 2.6, color: kActive, value: burst == null ? null : burst.$1 / burst.$2))),
                 AnimatedContainer(
                   duration: const Duration(milliseconds: 180),
-                  width: _recording ? 34 : 66,
-                  height: _recording ? 34 : 66,
+                  width: _recording ? 32 : 65,
+                  height: _recording ? 32 : 65,
                   decoration: BoxDecoration(
                     color: _videoMode ? const Color(0xFFE53935) : (_busy ? kInk.withValues(alpha: 0.6) : Colors.white),
-                    borderRadius: BorderRadius.circular(_recording ? 8 : 33),
+                    borderRadius: BorderRadius.circular(_recording ? 8 : 32.5),
                   ),
                   child: _countdown > 0 ? const Icon(Icons.close_rounded, color: Colors.black, size: 30) : null,
                 ),
@@ -1800,25 +1848,25 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
           onTap: _recording
               ? null
               : () async {
-                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage()));
+                  await Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => AlbumPage(onImport: _importPhoto)));
                   // The newest photo may have been deleted there.
                   await _loadLatest();
                 },
           onLongPress: _recording ? null : _importPhoto,
           child: latest == null || latest.path.endsWith('.mp4')
-              ? Icon(latest == null ? Icons.photo_library_outlined : Icons.play_arrow_rounded, color: kInk, size: 24)
+              ? Icon(latest == null ? Icons.photo_library_outlined : Icons.play_arrow_rounded, color: kInk, size: 20)
               : Image.file(
                   latest,
                   key: ValueKey('${latest.path} ${_editVersions[latest.path] ?? 0}'),
-                  width: 56,
-                  height: 56,
+                  width: RoundButton.circle,
+                  height: RoundButton.circle,
                   fit: BoxFit.cover,
                   cacheWidth: 200,
                   gaplessPlayback: true,
                   errorBuilder: (_, _, _) => const Icon(Icons.photo_library_outlined, color: kInk, size: 24),
                 ),
         ),
-        if (_pendingSaves > 0) const IgnorePointer(child: SizedBox.square(dimension: 56, child: CircularProgressIndicator(strokeWidth: 2.5, color: kActive))),
+        if (_pendingSaves > 0) const IgnorePointer(child: SizedBox.square(dimension: RoundButton.circle + 2, child: CircularProgressIndicator(strokeWidth: 2, color: kActive))),
       ],
     );
   }
@@ -1978,80 +2026,76 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   /// All controls. The sheet stays open for switches and closes for the
   /// ones that open something else. Controls that videos ignore are
   /// dimmed in video mode.
-  Widget _sheet(String aspectLabel) {
-    Widget Function(Color) icon(IconData data, [double size = 29]) => (c) => Icon(data, size: size, color: c);
-    Widget Function(Color) glyph(Glyph g) => (c) => GlyphIcon(g, size: 31, color: c);
+  Widget _sheet(String aspectLabel, double height) {
+    Widget Function(Color) glyph(Glyph g) => (c) => GlyphIcon(g, size: 35, color: c);
     void toggle(VoidCallback change) => setState(change);
     final photo = !_videoMode;
     final controls = [
-      SheetControl(label: 'FLASH', icon: icon(_flash ? Icons.flash_on_rounded : Icons.flash_off_rounded), active: _flash, onTap: _toggleFlash),
-      SheetControl(label: 'HDR', icon: icon(_hdrEnabled ? Icons.hdr_on_rounded : Icons.hdr_off_rounded, 38), active: _hdrEnabled, enabled: photo, onTap: () => toggle(() => _hdrEnabled = !_hdrEnabled)),
-      SheetControl(label: 'GRAIN', icon: glyph(Glyph.grain), active: _grain, onTap: () => toggle(() => _grain = !_grain)),
       SheetControl(
-        label: 'TIMER',
-        icon: icon(switch (_timerSeconds) { 3 => Icons.timer_3_rounded, 10 => Icons.timer_10_rounded, _ => Icons.timer_outlined }),
-        active: _timerSeconds > 0,
-        enabled: photo,
-        value: _timerSeconds == 0 ? 'Off' : '$_timerSeconds seconds',
-        onTap: _cycleTimer,
+        label: 'FLASH',
+        icon: (c) => _flashIcon(34, c),
+        active: _flash != FlashMode.off,
+        lit: _flash == FlashMode.torch,
+        value: switch (_flash) { FlashMode.off => 'Off', FlashMode.auto => 'Automatic', _ => 'On' },
+        onTap: _cycleFlash,
       ),
+      SheetControl(label: 'HDR', icon: (c) => HdrGlyph(on: _hdrEnabled, size: 36, color: c), active: _hdrEnabled, lit: false, value: _hdrEnabled ? 'Automatic' : 'Off', enabled: photo, onTap: () => toggle(() => _hdrEnabled = !_hdrEnabled)),
+      SheetControl(label: 'GRAIN', icon: glyph(Glyph.grain), active: _grain, onTap: () => toggle(() => _grain = !_grain)),
+      SheetControl(label: 'TIMER', icon: (c) => _timerIcon(35, c), active: _timerSeconds > 0, enabled: photo, value: _timerSeconds == 0 ? 'Off' : '$_timerSeconds seconds', onTap: _cycleTimer),
       SheetControl(label: 'EXPOSURE', icon: glyph(Glyph.exposure), active: _exposure != 0, value: _exposure.toStringAsFixed(1), onTap: () => _togglePanel(_Panel.exposure)),
       SheetControl(label: 'STYLES', icon: glyph(Glyph.styles), active: _temp != 0 || _lutIntensity != 1, onTap: () => _togglePanel(_Panel.styles)),
-      SheetControl(label: 'ASPECT', icon: (c) => AspectGlyph(aspectLabel, size: 34, color: c), enabled: photo, value: aspectLabel, onTap: _cycleAspect),
-      SheetControl(label: 'NIGHT MODE', icon: icon(Icons.bedtime_rounded), active: _nightMode, enabled: photo, onTap: _toggleNight),
-      SheetControl(label: 'GRID', icon: icon(Icons.grid_3x3_rounded), active: _grid, onTap: () => toggle(() => _grid = !_grid)),
+      SheetControl(label: 'ASPECT', icon: (c) => AspectGlyph(aspectLabel, size: 27, color: c), enabled: photo, value: aspectLabel, onTap: _cycleAspect),
+      SheetControl(label: 'NIGHT MODE', icon: glyph(Glyph.night), active: _nightMode, enabled: photo, onTap: _toggleNight),
+      SheetControl(label: 'GRID', icon: glyph(Glyph.grid), active: _grid, onTap: () => toggle(() => _grid = !_grid)),
       SheetControl(label: 'LEVEL', icon: glyph(Glyph.level), active: _level, onTap: () => toggle(() => _level = !_level)),
+      SheetControl(label: 'FORMAT', icon: (_) => FormatLabel(type: 'JPEG', detail: _small ? '3' : '12'), enabled: photo, value: _small ? 'Up to 3 megapixels' : 'Up to 12 megapixels', onTap: _toggleFormat),
       SheetControl(
         label: 'LENSES',
-        icon: icon(Icons.camera_rounded),
+        icon: glyph(Glyph.lenses),
         enabled: _cameras.isNotEmpty,
         onTap: () {
           _setMenu(false);
           _showLensPicker();
         },
       ),
-      SheetControl(
-        label: 'IMPORT',
-        icon: icon(Icons.add_photo_alternate_outlined),
-        onTap: () {
-          _setMenu(false);
-          _importPhoto();
-        },
-      ),
     ];
+    // Wide and even on a tall screen, closer together on a short one,
+    // and only then does it scroll.
+    const above = 46.0;
+    const below = 30.0;
+    final gap = ((height - above - below - 4 * SheetControl.height) / 3).clamp(14.0, 34.0);
     return GlassPanel(
-      radius: 38,
-      tint: 0.62,
-      child: SingleChildScrollView(
-        padding: const EdgeInsets.fromLTRB(20, 10, 20, 10),
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Container(width: 40, height: 5, decoration: BoxDecoration(color: Colors.white38, borderRadius: BorderRadius.circular(3))),
-            const SizedBox(height: 22),
-            for (var row = 0; row < controls.length; row += 3) ...[
-              Row(crossAxisAlignment: CrossAxisAlignment.start, children: [for (final c in controls.skip(row).take(3)) Expanded(child: c)]),
-              SizedBox(height: row + 3 < controls.length ? 24 : 12),
-            ],
-            TextButton.icon(
-              style: TextButton.styleFrom(foregroundColor: Colors.white70, minimumSize: const Size(0, kTouch)),
-              icon: const Icon(Icons.restart_alt_rounded, size: 18),
-              label: const Text('Restart camera', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w500)),
-              onPressed: () {
-                _setMenu(false);
-                _restartCamera();
-              },
+      radius: 46,
+      child: Stack(
+        children: [
+          SingleChildScrollView(
+            padding: const EdgeInsets.fromLTRB(19, above, 19, below),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                for (var row = 0; row < controls.length; row += 3) ...[
+                  if (row > 0) SizedBox(height: gap),
+                  Row(crossAxisAlignment: CrossAxisAlignment.start, children: [for (final c in controls.skip(row).take(3)) Expanded(child: c)]),
+                ],
+              ],
             ),
-          ],
-        ),
+          ),
+          Positioned(
+            top: 9,
+            left: 0,
+            right: 0,
+            child: Center(child: Container(width: 36, height: 4, decoration: BoxDecoration(color: Colors.white.withValues(alpha: 0.45), borderRadius: BorderRadius.circular(2)))),
+          ),
+        ],
       ),
     );
   }
 
-  static const double _topBarHeight = 52;
-
-  /// Shutter row, mode row, and the gaps around them.
-  static const double _controlsHeight = 172;
+  /// From the picture to the middle of the shutter, from there to the
+  /// middle of the lower row, and from there to the bottom.
+  static const double _toShutter = 53;
+  static const double _toModes = 93;
+  static const double _toBottom = 40;
 
   @override
   Widget build(BuildContext context) {
@@ -2061,8 +2105,17 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     final full = screen.width / screen.height;
     // Videos are always recorded in 9:16, whatever the photo ratio is.
     final (ratio, aspectLabel) = _videoMode ? (0.5625, '9:16') : [..._aspects, (full, 'FULL')][_aspectIndex];
-    final controlsTop = screen.height - media.padding.bottom - _controlsHeight;
-    final top = media.padding.top + _topBarHeight;
+    // The controls keep their place for every ratio: right under where a
+    // 3:4 picture ends. Spare height goes to the top first, and a short
+    // screen moves the controls closer together.
+    final free = screen.height - media.padding.vertical;
+    final standard = screen.width / 0.75;
+    const wanted = _toShutter + _toModes + _toBottom;
+    final topBar = (free - standard - wanted).clamp(50.0, 80.0);
+    final top = media.padding.top + topBar;
+    final squeeze = ((free - topBar - standard) / wanted).clamp(0.88, 1.0);
+    final controlsTop = (top + standard).clamp(0.0, screen.height - media.padding.bottom - wanted * squeeze);
+    final controlsHeight = screen.height - media.padding.bottom - controlsTop;
 
     // Edge to edge. Tall ratios run on under the controls, all others
     // end above them.
@@ -2083,7 +2136,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     }
     final photoBottom = photoTop + photoHeight;
     final overlaps = photoBottom > controlsTop + 1;
-    final overlayBottom = screen.height - (overlaps ? controlsTop : photoBottom) + 8;
+    final overlayBottom = screen.height - (overlaps ? controlsTop : photoBottom) + 10;
+    final sheetHeight = (free - 60).clamp(0.0, 546.0);
     final stops = zoomPresets(_minZoom, _maxZoom);
 
     final panel = switch (_panel) {
@@ -2144,7 +2198,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                       children: [
                         RepaintBoundary(child: _preview(photoWidth, photoHeight)),
                         if (_error == null && _grid) const GridLines(),
-                        if (_error == null && _level) LevelLine(source: widget.testTilt),
+                        if (_error == null && _level) FadeTransition(opacity: _sheetClosed, child: LevelLine(source: widget.testTilt)),
                         if (_countdown > 0)
                           Center(child: Text('$_countdown', style: const TextStyle(fontSize: 110, fontWeight: FontWeight.w500, shadows: [Shadow(blurRadius: 24, color: Colors.black54)]))),
                       ],
@@ -2158,7 +2212,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   left: 0,
                   right: 0,
                   bottom: 0,
-                  height: _controlsHeight + media.padding.bottom + 70,
+                  height: controlsHeight + media.padding.bottom + 70,
                   child: const IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.topCenter, end: Alignment.bottomCenter, colors: [Colors.transparent, Color(0xB3000000)])))),
                 ),
               if (photoTop < top - 1)
@@ -2169,7 +2223,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   height: top + 30,
                   child: const IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(gradient: LinearGradient(begin: Alignment.bottomCenter, end: Alignment.topCenter, colors: [Colors.transparent, Color(0xA6000000)])))),
                 ),
-              Positioned(left: 0, right: 0, top: media.padding.top, child: _topBar(aspectLabel)),
+              Positioned(left: 0, right: 0, top: media.padding.top, height: topBar, child: _topBar(aspectLabel)),
               Positioned(
                 left: 0,
                 right: 0,
@@ -2198,7 +2252,9 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                 left: 8,
                 right: 8,
                 bottom: overlayBottom,
-                child: AnimatedSwitcher(
+                child: FadeTransition(
+                  opacity: _sheetClosed,
+                  child: AnimatedSwitcher(
                   duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 220),
                   switchInCurve: Curves.easeOutCubic,
                   switchOutCurve: Curves.easeInCubic,
@@ -2206,49 +2262,38 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: SlideTransition(position: Tween<Offset>(begin: const Offset(0, 0.12), end: Offset.zero).animate(animation), child: child)),
                   child: KeyedSubtree(key: ValueKey(_panel), child: _error == null || _panel != _Panel.none ? panel : const SizedBox.shrink()),
                 ),
+                ),
               ),
               Positioned(
                 left: 0,
                 right: 0,
                 top: controlsTop,
-                height: _controlsHeight,
-                child: Center(
-                  child: ConstrainedBox(
-                    constraints: const BoxConstraints(maxWidth: 420),
-                    child: Padding(
-                      padding: const EdgeInsets.fromLTRB(28, 8, 28, 8),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                height: controlsHeight,
+                child: FadeTransition(
+                  opacity: _sheetClosed,
+                  child: Center(
+                    child: SizedBox(
+                      width: screen.width < 420 ? screen.width : 420,
+                      child: Stack(
                         children: [
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              _whileIdle(
-                                RoundButton(
-                                  label: 'Cameras',
-                                  active: _panel == _Panel.films,
-                                  onTap: () => _togglePanel(_Panel.films),
-                                  onLongPress: _openCameraManager,
-                                  child: AnimatedSwitcher(
-                                    duration: reduceMotion ? Duration.zero : const Duration(milliseconds: 300),
-                                    switchInCurve: popCurve,
-                                    transitionBuilder: (child, animation) => FadeTransition(opacity: animation, child: ScaleTransition(scale: animation, child: child)),
-                                    child: SizedBox(key: ValueKey<RetroFilter>(_filter), width: 34, height: 34, child: _filterIcon(_filter, 34)),
-                                  ),
-                                ),
+                          _controlRow(_toShutter * squeeze, [
+                            _whileIdle(
+                              RoundButton(
+                                label: 'Cameras',
+                                active: _panel == _Panel.films,
+                                onTap: () => _togglePanel(_Panel.films),
+                                onLongPress: _openCameraManager,
+                                child: GlyphIcon(Glyph.film, size: 25, color: _panel == _Panel.films ? kActive : kInk),
                               ),
-                              _shutter(),
-                              _whileIdle(RoundButton(label: 'Controls', onTap: () => _setMenu(!_showMenu), child: const GlyphIcon(Glyph.controls))),
-                            ],
-                          ),
-                          Row(
-                            mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                            children: [
-                              _whileIdle(_albumButton()),
-                              Flexible(child: _whileIdle(ModeSwitch(video: _videoMode, onChanged: _setVideoMode))),
-                              _whileIdle(RoundButton(label: 'Switch camera', onTap: _flipCamera, child: const GlyphIcon(Glyph.flip))),
-                            ],
-                          ),
+                            ),
+                            _shutter(),
+                            _whileIdle(RoundButton(label: 'Controls', onTap: () => _setMenu(!_showMenu), child: const GlyphIcon(Glyph.controls, size: 25))),
+                          ]),
+                          _controlRow((_toShutter + _toModes) * squeeze, [
+                            _whileIdle(_albumButton()),
+                            Flexible(child: _whileIdle(ModeSwitch(mode: _mode, onChanged: _setMode))),
+                            _whileIdle(RoundButton(label: 'Switch camera', onTap: _flipCamera, child: const GlyphIcon(Glyph.flip, size: 27))),
+                          ]),
                         ],
                       ),
                     ),
@@ -2265,7 +2310,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   return Stack(
                     children: [
                       Positioned.fill(
-                        child: GestureDetector(onTap: () => _setMenu(false), child: ColoredBox(color: Colors.black.withValues(alpha: 0.28 * open))),
+                        child: GestureDetector(onTap: () => _setMenu(false), behavior: HitTestBehavior.opaque),
                       ),
                       Align(alignment: Alignment.bottomCenter, child: FractionalTranslation(translation: Offset(0, 1 - open), child: sheet)),
                     ],
@@ -2275,8 +2320,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   onVerticalDragUpdate: (d) => _menuController.value -= (d.primaryDelta ?? 0) / 520,
                   onVerticalDragEnd: (d) => _setMenu((d.primaryVelocity ?? 0) < 500 && _menuController.value > 0.7),
                   child: ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: 460, maxHeight: screen.height - top),
-                    child: Padding(padding: EdgeInsets.fromLTRB(10, 0, 10, media.padding.bottom + 10), child: _sheet(aspectLabel)),
+                    constraints: BoxConstraints(maxWidth: 460, maxHeight: sheetHeight + media.padding.bottom + 8),
+                    child: Padding(padding: EdgeInsets.fromLTRB(8, 0, 8, media.padding.bottom + 8), child: _sheet(aspectLabel, sheetHeight)),
                   ),
                 ),
               ),
@@ -2286,6 +2331,19 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       ),
     );
   }
+
+  /// The glass shows what is behind it, so everything the sheet slides
+  /// over fades out and only the picture is left.
+  late final Animation<double> _sheetClosed = ReverseAnimation(_menuController);
+
+  /// Three things side by side, their middle at [middle].
+  Widget _controlRow(double middle, List<Widget> children) => Positioned(
+        left: 26,
+        right: 26,
+        top: middle - 40,
+        height: 80,
+        child: Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: children),
+      );
 
   /// Dimmed and out of reach while a video records: a change would not
   /// reach the recording any more.
@@ -2822,7 +2880,7 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
-          ListTile(title: Text('v46 - Cleaner photos, new viewfinder'), subtitle: Text('Photos in dim rooms are much cleaner: Camellia takes several frames, lines them up, and removes noise before it adds film grain. Hold still until the ring around the shutter is full. Night Mode uses six frames. The viewfinder is new: a larger picture, zoom stops, a level line, quick switches on top, and every control in one sheet, with a Grain switch and a 10 second timer. Your cameras are one tap to the left of the shutter.')),
+          ListTile(title: Text('v46 - Cleaner photos, new viewfinder'), subtitle: Text('Photos in dim rooms are much cleaner: Camellia takes several frames, lines them up, and removes noise before it adds film grain. Hold still until the ring around the shutter is full. Night has its own place next to Photo and uses six frames. The viewfinder is new: a larger picture, zoom stops, a level line, quick switches on top, and every control on one sheet of glass. New there: automatic flash, a Grain switch, a 10 second timer, and a smaller photo format. Your cameras are one tap to the left of the shutter, and Import is now in the Album.')),
           ListTile(title: Text('v45 - Faster, cleaner, safer'), subtitle: Text('Photos save in the background, so the shutter is ready again right away. HDR takes extra frames only when a scene needs them and ignores things that moved. Night Mode now combines four frames for less noise. Photos taken with the phone held sideways are saved the right way up, and saved videos match their preview.')),
           ListTile(title: Text('v44 - Aligned HDR'), subtitle: Text('HDR frames are aligned before they are combined, so hand shake no longer blurs edges.')),
           ListTile(title: Text('v43 - Smoother still'), subtitle: Text('Faster photo saves and a smoother viewfinder and filter strip.')),
@@ -2980,7 +3038,10 @@ enum _GallerySort { added, captured }
 /// Videos, Favorites, and Collages instead. Favorites are kept in
 /// favorites.json next to the photos, so they survive restarts.
 class AlbumPage extends StatefulWidget {
-  const AlbumPage({super.key});
+  const AlbumPage({super.key, this.onImport});
+
+  /// Adds a photo from the phone with the camera and style in use.
+  final VoidCallback? onImport;
   @override
   State<AlbumPage> createState() => _AlbumPageState();
 }
@@ -3312,6 +3373,20 @@ class _AlbumPageState extends State<AlbumPage> {
                               ),
                             ),
                             const Spacer(),
+                            if (widget.onImport != null) ...[
+                              Tooltip(
+                                message: 'Import photo',
+                                child: GestureDetector(
+                                  onTap: widget.onImport,
+                                  child: const LiquidGlassContainer(
+                                    borderRadius: 18,
+                                    blur: 20,
+                                    child: SizedBox(width: 36, height: 36, child: Icon(Icons.add_photo_alternate_outlined, color: Colors.white, size: 20)),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(width: 8),
+                            ],
                             GestureDetector(
                               onTap: _openFilterMenu,
                               child: const LiquidGlassContainer(
