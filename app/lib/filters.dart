@@ -346,6 +346,13 @@ double _grainNoise(int x, int y, int seed) {
   return ((h % 1000) / 1000.0 - 0.5) * 2.0;
 }
 
+/// How much bigger a photo is than its 720px Darkroom preview. Sizes
+/// that were fixed pixel counts (stamp, prism, dividers, scanlines)
+/// multiply by this, so the saved photo matches the preview instead
+/// of shrinking those details to almost nothing at 12 megapixels.
+/// Same rule as PhotoMath.detailScale in Kotlin.
+int detailScale(int width, int height) => math.max(1, (math.min(width, height) / 720).round());
+
 img.Image _colourPass(
   img.Image src,
   RetroFilter filter, {
@@ -409,7 +416,9 @@ img.Image _colourPass(
   }
   // VHS scanlines, drawn after colour, before frames.
   if (filter == RetroFilter.vhsLook) {
-    for (var y = 0; y < out.height; y += 3) {
+    final scan = detailScale(out.width, out.height);
+    for (var y = 0; y < out.height; y++) {
+      if (y % (3 * scan) >= scan) continue;
       for (var x = 0; x < out.width; x++) {
         final px = out.getPixel(x, y);
         out.setPixelRgba(x, y, px.r * 0.88, px.g * 0.88, px.b * 0.88, 255);
@@ -420,7 +429,7 @@ img.Image _colourPass(
 }
 
 img.Image _addWhiteBorder(img.Image src) {
-  final border = (math.min(src.width, src.height) * 0.06).round().clamp(12, 120);
+  final border = (math.min(src.width, src.height) * 0.06).round().clamp(12, 1 << 20);
   final bottom = border * 2;
   final out = img.Image(width: src.width + border * 2, height: src.height + border + bottom, numChannels: 4);
   img.fill(out, color: img.ColorRgb8(255, 255, 255));
@@ -429,7 +438,7 @@ img.Image _addWhiteBorder(img.Image src) {
 }
 
 img.Image _addSlideBorder(img.Image src) {
-  final border = (math.min(src.width, src.height) * 0.03).round().clamp(6, 60);
+  final border = (math.min(src.width, src.height) * 0.03).round().clamp(6, 1 << 20);
   final out = img.Image(width: src.width + border * 2, height: src.height + border * 2, numChannels: 4);
   img.fill(out, color: img.ColorRgb8(0, 0, 0));
   img.compositeImage(out, src, dstX: border, dstY: border);
@@ -440,12 +449,13 @@ img.Image _addHalfDivider(img.Image src) {
   final out = img.Image(width: src.width, height: src.height, numChannels: 4);
   img.compositeImage(out, src, dstX: 0, dstY: 0);
   final mid = src.width ~/ 2;
-  img.fillRect(out, x1: mid - 2, y1: 0, x2: mid + 2, y2: src.height - 1, color: img.ColorRgb8(0, 0, 0));
+  final half = 2 * detailScale(src.width, src.height);
+  img.fillRect(out, x1: mid - half, y1: 0, x2: mid + half, y2: src.height - 1, color: img.ColorRgb8(0, 0, 0));
   return out;
 }
 
 img.Image _addThreeD(img.Image src) {
-  const gap = 8;
+  final gap = 8 * detailScale(src.width, src.height);
   final out = img.Image(width: src.width * 2 + gap, height: src.height, numChannels: 4);
   img.fill(out, color: img.ColorRgb8(0, 0, 0));
   img.compositeImage(out, src, dstX: 0, dstY: 0);
@@ -456,8 +466,8 @@ img.Image _addThreeD(img.Image src) {
 img.Image _addGolfGrid(img.Image src) {
   final pw = src.width ~/ 2;
   final ph = src.height ~/ 2;
-  final small = img.copyResize(src, width: pw, height: ph);
-  const gap = 6;
+  final small = img.copyResize(src, width: pw, height: ph, interpolation: img.Interpolation.average);
+  final gap = 6 * detailScale(src.width, src.height);
   final out = img.Image(width: pw * 2 + gap, height: ph * 2 + gap, numChannels: 4);
   img.fill(out, color: img.ColorRgb8(0, 0, 0));
   img.compositeImage(out, small, dstX: 0, dstY: 0);
@@ -472,18 +482,21 @@ img.Image _addSprocket(img.Image src) {
   final cropH = (src.width * 0.42).round().clamp(10, src.height);
   final top = (src.height - cropH) ~/ 2;
   final cropped = img.copyCrop(src, x: 0, y: top, width: src.width, height: cropH);
-  final band = (cropH * 0.28).round().clamp(10, 120);
+  final band = (cropH * 0.28).round().clamp(10, 1 << 20);
   final out = img.Image(width: src.width, height: cropH + band * 2, numChannels: 4);
   img.fill(out, color: img.ColorRgb8(0, 0, 0));
   img.compositeImage(out, cropped, dstX: 0, dstY: band);
   // Holes: white rectangles along both bands, drawn, not copied art.
-  final holeW = (src.width / 14).round().clamp(8, 80);
+  // Twelve holes spread over the full width: fixed 80px holes used
+  // to stop a third of the way across a full-size photo.
+  final step = src.width / 12;
+  final holeW = (step * 0.8).round();
   final holeH = (band * 0.55).round();
   for (var i = 0; i < 12; i++) {
-    final x = 8 + i * (holeW + 10);
-    if (x + holeW >= src.width) break;
-    img.fillRect(out, x1: x, y1: (band - holeH) ~/ 2, x2: x + holeW, y2: (band - holeH) ~/ 2 + holeH, color: img.ColorRgb8(240, 240, 240));
-    img.fillRect(out, x1: x, y1: band + cropH + (band - holeH) ~/ 2, x2: x + holeW, y2: band + cropH + (band - holeH) ~/ 2 + holeH, color: img.ColorRgb8(240, 240, 240));
+    final x = (step * i + step * 0.1).round();
+    for (final y in [(band - holeH) ~/ 2, band + cropH + (band - holeH) ~/ 2]) {
+      img.fillRect(out, x1: x, y1: y, x2: x + holeW, y2: y + holeH, color: img.ColorRgb8(240, 240, 240));
+    }
   }
   return out;
 }
@@ -542,10 +555,16 @@ img.Image applyFilter(
 }
 
 void _drawStamp(img.Image image, String text) {
+  final scale = detailScale(image.width, image.height);
   final textWidth = text.length * 14;
-  final sx = math.max(8, image.width - textWidth - 16);
-  final sy = math.max(8, image.height - 40);
-  img.drawString(image, text, font: img.arial24, x: sx, y: sy, color: img.ColorRgb8(255, 200, 60));
+  var stamp = img.Image(width: textWidth, height: 30, numChannels: 4);
+  img.drawString(stamp, text, font: img.arial24, x: 0, y: 0, color: img.ColorRgb8(255, 200, 60));
+  if (scale > 1) {
+    stamp = img.copyResize(stamp, width: textWidth * scale, interpolation: img.Interpolation.linear);
+  }
+  final sx = math.max(8, image.width - (textWidth + 16) * scale);
+  final sy = math.max(8, image.height - 40 * scale);
+  img.compositeImage(image, stamp, dstX: sx, dstY: sy);
 }
 
 img.Image warpFisheye(img.Image src) {
@@ -579,15 +598,18 @@ img.Image applyPostEffects(
   bool starburst = false,
 }) {
   var image = src;
+  final scale = detailScale(src.width, src.height);
   if (beauty) {
-    // Light 3x3 blur blended 50 percent, for skin smoothing.
+    // Light 9-tap blur blended 50 percent, for skin smoothing. The
+    // taps spread with photo size: neighbouring pixels at full
+    // resolution are nearly equal, so a fixed 3x3 did nothing there.
     final blurred = img.Image(width: src.width, height: src.height, numChannels: 4);
     for (var y = 0; y < src.height; y++) {
       for (var x = 0; x < src.width; x++) {
         var sr = 0.0, sg = 0.0, sb = 0.0, n = 0.0;
         for (var dy = -1; dy <= 1; dy++) {
           for (var dx = -1; dx <= 1; dx++) {
-            final nx = x + dx, ny = y + dy;
+            final nx = x + dx * scale, ny = y + dy * scale;
             if (nx < 0 || ny < 0 || nx >= src.width || ny >= src.height) continue;
             final px = src.getPixel(nx, ny);
             sr += px.r.toDouble(); sg += px.g.toDouble(); sb += px.b.toDouble(); n++;
@@ -604,8 +626,8 @@ img.Image applyPostEffects(
     for (var y = 0; y < image.height; y++) {
       for (var x = 0; x < image.width; x++) {
         final a = image.getPixel(x, y);
-        final left = image.getPixel((x - 18).clamp(0, image.width - 1), y);
-        final right = image.getPixel((x + 18).clamp(0, image.width - 1), y);
+        final left = image.getPixel((x - 18 * scale).clamp(0, image.width - 1), y);
+        final right = image.getPixel((x + 18 * scale).clamp(0, image.width - 1), y);
         out.setPixelRgba(x, y, a.r * 0.6 + left.r * 0.2 + right.r * 0.2, a.g * 0.6 + left.g * 0.2 + right.g * 0.2, a.b * 0.6 + left.b * 0.2 + right.b * 0.2, 255);
       }
     }
@@ -629,7 +651,7 @@ img.Image applyPostEffects(
         if (nd) {
           r *= 0.72; g *= 0.72; b *= 0.72;
         }
-        if (dust && _grainNoise(x, y, 999) > 0.985) {
+        if (dust && _grainNoise(x ~/ scale, y ~/ scale, 999) > 0.985) {
           r = 255; g = 255; b = 255;
         }
         out.setPixelRgba(x, y, _clamp255(r), _clamp255(g), _clamp255(b), 255);
@@ -650,7 +672,7 @@ img.Image applyPostEffects(
         final px = image.getPixel(x, y);
         final lum = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
         if (lum < 235 || x % 3 != 0 || y % 3 != 0) continue;
-        final len = ((lum - 235) / 20 * 8).round().clamp(2, 12);
+        final len = ((lum - 235) / 20 * 8).round().clamp(2, 12) * scale;
         for (var d = 1; d <= len; d++) {
           final add = (1 - d / (len + 1)) * 80;
           for (final pair in [
@@ -672,10 +694,27 @@ img.Image applyPostEffects(
   return image;
 }
 
+/// Resize to fill exactly [width] x [height] with a centre crop, so a
+/// photo of another shape is trimmed instead of squashed.
+img.Image _coverResize(img.Image src, int width, int height) {
+  if (src.width == width && src.height == height) return src;
+  final cropped = _cropToAspect(src, width / height);
+  return img.copyResize(cropped, width: width, height: height, interpolation: img.Interpolation.average);
+}
+
+img.Image _cropToAspect(img.Image src, double aspect) {
+  final current = src.width / src.height;
+  if ((current - aspect).abs() < 0.01) return src;
+  final cropW = current > aspect ? (src.height * aspect).round() : src.width;
+  final cropH = current > aspect ? src.height : (src.width / aspect).round();
+  if (cropW < 10 || cropH < 10) return src;
+  return img.copyCrop(src, x: (src.width - cropW) ~/ 2, y: (src.height - cropH) ~/ 2, width: cropW, height: cropH);
+}
+
 img.Image blendImages(img.Image first, img.Image second) {
   final resized = (second.width == first.width && second.height == first.height)
       ? second
-      : img.copyResize(second, width: first.width, height: first.height);
+      : _coverResize(second, first.width, first.height);
   final out = img.Image(width: first.width, height: first.height, numChannels: 4);
   for (var y = 0; y < first.height; y++) {
     for (var x = 0; x < first.width; x++) {
@@ -687,7 +726,10 @@ img.Image blendImages(img.Image first, img.Image second) {
   return out;
 }
 
-img.Image _processBase(
+/// The film look and effects on a decoded photo, without frame, stamp,
+/// or encoding. Public so the parity test can compare exact pixels
+/// with the native engine.
+img.Image processBase(
   img.Image decoded,
   RetroFilter filter, {
   double tempAdjust = 0,
@@ -704,222 +746,115 @@ img.Image _processBase(
   bool starburst = false,
   double grainScale = 1.0,
   bool grainEnabled = true,
+  double lutIntensity = 1.0,
 }) {
-  var working = fisheye ? warpFisheye(decoded) : decoded;
-  var coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, grainScale: grainScale, grainEnabled: grainEnabled);
+  final working = fisheye ? warpFisheye(decoded) : decoded;
+  final coloured = _colourPass(working, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, grainScale: grainScale, grainEnabled: grainEnabled);
+  // LUT strength fades the film look only. It used to blend the whole
+  // result with the untouched photo, which doubled the picture when
+  // fisheye was on and hid every other effect at low strength.
+  if (lutIntensity < 1.0) {
+    for (var y = 0; y < coloured.height; y++) {
+      for (var x = 0; x < coloured.width; x++) {
+        final a = coloured.getPixel(x, y);
+        final b = working.getPixel(x, y);
+        coloured.setPixelRgba(x, y, a.r * lutIntensity + b.r * (1 - lutIntensity), a.g * lutIntensity + b.g * (1 - lutIntensity), a.b * lutIntensity + b.b * (1 - lutIntensity), 255);
+      }
+    }
+  }
   return applyPostEffects(coloured, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst);
 }
 
-/// Centre-crop a JPEG to [aspect] (width / height) without stretching.
-/// If the image already matches the aspect (within 0.01) or cannot be
-/// decoded, the original bytes are returned unchanged, so a failed crop
-/// never breaks a capture.
-Uint8List cropToAspectBytes(Uint8List bytes, double aspect) {
-  try {
-    final decoded = img.decodeImage(bytes);
-    if (decoded == null) return bytes;
-    final imageAspect = decoded.width / decoded.height;
-    if ((imageAspect - aspect).abs() < 0.01) return bytes;
-    int cropW, cropH, x, y;
-    if (imageAspect > aspect) {
-      cropH = decoded.height;
-      cropW = (decoded.height * aspect).round();
-      x = (decoded.width - cropW) ~/ 2;
-      y = 0;
-    } else {
-      cropW = decoded.width;
-      cropH = (decoded.width / aspect).round();
-      x = 0;
-      y = (decoded.height - cropH) ~/ 2;
-    }
-    if (cropW < 10 || cropH < 10) return bytes;
-    final cropped = img.copyCrop(decoded, x: x, y: y, width: cropW, height: cropH);
-    return Uint8List.fromList(img.encodeJpg(cropped, quality: 95));
-  } catch (_) {
-    return bytes;
-  }
-}
-
-/// GCam-style detail pass, v42: unsharp mask. A 3x3 box blur is the
-/// soft version, the difference is the detail, and a fraction of it
-/// is added back. On a flat area neighbours are equal, so nothing
-/// changes; on an edge it lifts contrast. Amount 0.35 is the v42
-/// capture default: visible at full zoom, not crunchy.
+/// Detail pass: unsharp mask on luminance. The difference between a
+/// pixel and its 3x3 average is the detail, and a fraction of it is
+/// added back. Differences under 3 levels are mostly noise and fade
+/// out, so flat sky and skin stay clean. The native engine does the
+/// same in PhotoMath.kt.
 img.Image sharpenImage(img.Image src, {double amount = 0.35}) {
   if (src.width < 3 || src.height < 3 || amount <= 0) return src;
-  final out = img.Image(width: src.width, height: src.height, numChannels: 4);
-  for (var y = 0; y < src.height; y++) {
-    for (var x = 0; x < src.width; x++) {
-      var sr = 0.0, sg = 0.0, sb = 0.0, n = 0.0;
-      for (var dy = -1; dy <= 1; dy++) {
-        for (var dx = -1; dx <= 1; dx++) {
-          final nx = x + dx, ny = y + dy;
-          if (nx < 0 || ny < 0 || nx >= src.width || ny >= src.height) continue;
-          final px = src.getPixel(nx, ny);
-          sr += px.r.toDouble();
-          sg += px.g.toDouble();
-          sb += px.b.toDouble();
+  final w = src.width, h = src.height;
+  final lum = Float32List(w * h);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      final px = src.getPixel(x, y);
+      lum[y * w + x] = 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
+    }
+  }
+  final out = img.Image(width: w, height: h, numChannels: 4);
+  for (var y = 0; y < h; y++) {
+    for (var x = 0; x < w; x++) {
+      var sum = 0.0;
+      var n = 0;
+      for (var ny = math.max(0, y - 1); ny <= math.min(h - 1, y + 1); ny++) {
+        for (var nx = math.max(0, x - 1); nx <= math.min(w - 1, x + 1); nx++) {
+          sum += lum[ny * w + nx];
           n++;
         }
       }
-      final orig = src.getPixel(x, y);
-      out.setPixelRgba(
-        x,
-        y,
-        _clamp255(orig.r + (orig.r - sr / n) * amount),
-        _clamp255(orig.g + (orig.g - sg / n) * amount),
-        _clamp255(orig.b + (orig.b - sb / n) * amount),
-        255,
-      );
+      final d = lum[y * w + x] - sum / n;
+      final add = amount * d * math.min(1.0, d.abs() / 3);
+      final px = src.getPixel(x, y);
+      out.setPixelRgba(x, y, _clamp255(px.r + add), _clamp255(px.g + add), _clamp255(px.b + add), 255);
     }
   }
   return out;
 }
 
-/// Single-frame HDR look, v42: lift shadows, tame highlights.
-/// Dark pixels get a lift toward mid grey, bright pixels get a
-/// small pull down. It cannot recover clipped detail the sensor
-/// never recorded, that is what the 3-frame bracket is for, but it
-/// gives the HDR feel on a single frame with no extra capture time.
+/// Shadow lift and highlight shaping, 0..255. Black stays 0 and white
+/// stays 255: the first version lifted pure black to 23 and pulled
+/// white to 248 on every photo, which read as haze next to a stock
+/// camera. Same curve as toneCurve in PhotoMath.kt.
+double hdrToneCurve(double v, {double strength = 1.0}) {
+  if (strength <= 0) return v;
+  if (v < 128) {
+    final u = 1 - v / 128;
+    return v + 0.6 * strength * v * u * u;
+  }
+  if (v > 200) {
+    final t = (v - 200) / 55;
+    return v - 8 * strength * t * (1 - t);
+  }
+  return v;
+}
+
+/// Single-frame HDR look: lift shadows, shape highlights. It cannot
+/// recover detail the sensor clipped, that is what the extra HDR
+/// frames in the native engine are for.
 img.Image hdrToneMap(img.Image src, {double strength = 1.0}) {
   if (strength <= 0) return src;
+  final curve = [for (var i = 0; i < 256; i++) _clamp255(hdrToneCurve(i.toDouble(), strength: strength)).round()];
   final out = img.Image(width: src.width, height: src.height, numChannels: 4);
   for (var y = 0; y < src.height; y++) {
     for (var x = 0; x < src.width; x++) {
       final px = src.getPixel(x, y);
-      double lift(double v) {
-        if (v < 128) return v + (128 - v) * 0.18 * strength;
-        if (v > 200) return v - (v - 200) * 0.12 * strength;
-        return v;
-      }
-
-      out.setPixelRgba(x, y, _clamp255(lift(px.r.toDouble())), _clamp255(lift(px.g.toDouble())), _clamp255(lift(px.b.toDouble())), 255);
+      out.setPixelRgba(x, y, curve[px.r.toInt()], curve[px.g.toInt()], curve[px.b.toInt()], 255);
     }
   }
   return out;
 }
 
-/// Estimate how far [frame] is shifted from [reference], v44.
-/// Hand shake between bracket frames used to ghost edges because
-/// v42 merged unaligned. This searches integer shifts on a
-/// luminance grid sampled every 4px, up to 24px each way, and
-/// returns the shift that best matches the reference. Exposure
-/// differs between bracket frames, so matching uses luminance
-/// differences normalised per frame pair by their mean offset:
-/// a constant brightness change does not move the best shift.
-(int, int) estimateFrameShift(img.Image reference, img.Image frame) {
-  const step = 4;
-  const maxShift = 24;
-  final w = math.min(reference.width, frame.width);
-  final h = math.min(reference.height, frame.height);
-  if (w < 32 || h < 32) return (0, 0);
-  double lum(img.Image image, int x, int y) {
-    final px = image.getPixel(x, y);
-    return 0.299 * px.r + 0.587 * px.g + 0.114 * px.b;
-  }
-
-  var bestDx = 0;
-  var bestDy = 0;
-  var bestScore = double.infinity;
-  for (var dy = -maxShift; dy <= maxShift; dy += step) {
-    for (var dx = -maxShift; dx <= maxShift; dx += step) {
-      var sum = 0.0;
-      var sumSq = 0.0;
-      var n = 0;
-      for (var y = maxShift; y < h - maxShift; y += step * 2) {
-        for (var x = maxShift; x < w - maxShift; x += step * 2) {
-          final diff = lum(frame, x + dx, y + dy) - lum(reference, x, y);
-          sum += diff;
-          sumSq += diff * diff;
-          n++;
-        }
-      }
-      if (n == 0) continue;
-      // Variance of the difference: exposure offset shifts the
-      // mean, misalignment raises the variance.
-      final score = sumSq / n - (sum / n) * (sum / n);
-      if (score < bestScore) {
-        bestScore = score;
-        bestDx = dx;
-        bestDy = dy;
-      }
-    }
-  }
-  return (bestDx, bestDy);
-}
-
-/// Exposure fusion for bracketed HDR, v42, aligned in v44. Per
-/// pixel, each frame is weighted by how well exposed it is (a
-/// Gaussian around mid grey) times its saturation, so shadows
-/// come mostly from the bright frame and highlights mostly from
-/// the dark frame. Each frame is first aligned to the middle
-/// frame by estimateFrameShift, so hand shake no longer ghosts
-/// static edges. Moving subjects can still ghost, that needs
-/// deghosting, a later step.
-img.Image mergeHdrFrames(List<img.Image> frames) {
-  if (frames.isEmpty) throw ArgumentError('Need at least one frame');
-  if (frames.length == 1) return frames.first;
-  final w = frames.map((f) => f.width).reduce((a, b) => a < b ? a : b);
-  final h = frames.map((f) => f.height).reduce((a, b) => a < b ? a : b);
-  final resized = frames.map((f) => (f.width == w && f.height == h) ? f : img.copyResize(f, width: w, height: h)).toList();
-  final reference = resized[resized.length ~/ 2];
-  final shifts = resized.map((f) => identical(f, reference) ? (0, 0) : estimateFrameShift(reference, f)).toList();
-  final out = img.Image(width: w, height: h, numChannels: 4);
-  for (var y = 0; y < h; y++) {
-    for (var x = 0; x < w; x++) {
-      var sr = 0.0, sg = 0.0, sb = 0.0, sw = 0.0;
-      for (var i = 0; i < resized.length; i++) {
-        final f = resized[i];
-        final sx = x + shifts[i].$1;
-        final sy = y + shifts[i].$2;
-        if (sx < 0 || sy < 0 || sx >= w || sy >= h) continue;
-        final px = f.getPixel(sx, sy);
-        final lum = (0.299 * px.r + 0.587 * px.g + 0.114 * px.b) / 255.0;
-        final exposed = math.exp(-math.pow(lum - 0.5, 2) / (2 * 0.2 * 0.2));
-        final sat = (math.max(px.r, math.max(px.g, px.b)) - math.min(px.r, math.min(px.g, px.b))) / 255.0;
-        final weight = exposed * (0.5 + sat);
-        sr += px.r * weight;
-        sg += px.g * weight;
-        sb += px.b * weight;
-        sw += weight;
-      }
-      if (sw <= 0) {
-        final px = resized[resized.length ~/ 2].getPixel(x, y);
-        out.setPixelRgba(x, y, px.r, px.g, px.b, 255);
-      } else {
-        out.setPixelRgba(x, y, _clamp255(sr / sw), _clamp255(sg / sw), _clamp255(sb / sw), 255);
-      }
-    }
-  }
-  return out;
-}
-
-/// Decode bracket JPEGs, merge them, re-encode. Returns the middle
-/// frame unchanged when only one frame decodes, so a failed bracket
-/// never loses the shot.
-Uint8List mergeHdrBracketBytes(List<Uint8List> bracketBytes) {
-  final frames = <img.Image>[];
-  for (final b in bracketBytes) {
-    final decoded = img.decodeImage(b);
-    if (decoded != null) frames.add(decoded);
-  }
-  if (frames.isEmpty) throw ArgumentError('Could not decode HDR bracket');
-  if (frames.length == 1) return bracketBytes.first;
-  return Uint8List.fromList(img.encodeJpg(mergeHdrFrames(frames), quality: 95));
-}
-
-/// HDR look plus sharpening on already-processed bytes, v43. This is
-/// the Dart fallback for the native Kotlin enhance pass in
-/// MainActivity.kt: same tone curve, same unsharp amount, so a
-/// photo looks the same whichever engine ran. Capture tries native
-/// first because Kotlin pixel loops on a background thread are far
-/// faster than Dart per-pixel loops, and falls back here when the
-/// native channel is unavailable.
-Uint8List enhancePhotoBytes(Uint8List bytes, {double amount = 0.35, double strength = 1.0}) {
-  final decoded = img.decodeImage(bytes);
-  if (decoded == null) throw ArgumentError('Could not decode photo to enhance');
-  final enhanced = sharpenImage(hdrToneMap(decoded, strength: strength), amount: amount);
-  return Uint8List.fromList(img.encodeJpg(enhanced, quality: 95));
+/// What the native engine needs to know about a filter, ready for the
+/// method channel. The colour matrix is the live preview matrix, so
+/// viewfinder, native photo, and Dart fallback share one set of
+/// numbers and Kotlin never holds a second copy of the filter table.
+Map<String, Object> nativeLook(
+  RetroFilter filter, {
+  double tempAdjust = 0,
+  double tintAdjust = 0,
+  double exposureAdjust = 0,
+  double saturationAdjust = 0,
+  double lutIntensity = 1.0,
+}) {
+  final p = _params[filter]!;
+  return {
+    'matrix': livePreviewMatrix(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust),
+    'vignette': p.vignette,
+    'grain': p.grain * 0.5,
+    'seed': filter.index + 1,
+    'scanlines': filter == RetroFilter.vhsLook,
+    'lut': lutIntensity.clamp(0.0, 1.0),
+    'frame': p.frame.name,
+  };
 }
 
 Uint8List processPhotoBytes(
@@ -944,6 +879,7 @@ Uint8List processPhotoBytes(
   double grainScale = 1.0,
   bool grainEnabled = true,
   double? cropAspect,
+  int quarterTurns = 0,
   bool hdrLook = false,
   bool sharpen = false,
   double sharpenAmount = 0.35,
@@ -952,64 +888,31 @@ Uint8List processPhotoBytes(
   if (decoded == null) {
     throw ArgumentError('Could not decode photo');
   }
-  // Bound max-preset captures: a 50MP frame would hand the per-pixel
-  // pipeline tens of millions of pixels. Cap the longest edge to
-  // 4000px in memory, same bound as capImageBytes, before colour.
-  var decodedCapped = decoded;
-  if (decoded.width > 4000 || decoded.height > 4000) {
-    decodedCapped = decoded.width >= decoded.height ? img.copyResize(decoded, width: 4000) : img.copyResize(decoded, height: 4000);
+  // Bound very large frames: cap the longest edge to 4000px, same
+  // bound as capImageBytes, before the per-pixel passes.
+  var source = decoded;
+  if (source.width > 4000 || source.height > 4000) {
+    source = source.width >= source.height
+        ? img.copyResize(source, width: 4000, interpolation: img.Interpolation.average)
+        : img.copyResize(source, height: 4000, interpolation: img.Interpolation.average);
   }
-  final decodedFinal = decodedCapped;
-  // Centre-crop in memory before the colour pass: cropping here
-  // keeps capture to a single decode/encode cycle. The old path
-  // cropped to JPEG first (quality 95) and then processed and
-  // re-encoded (quality 92), so every capture paid two lossy
-  // generations before it was saved.
-  var source = decodedFinal;
-  if (cropAspect != null) {
-    final imageAspect = decodedFinal.width / decodedFinal.height;
-    if ((imageAspect - cropAspect).abs() >= 0.01) {
-      int cropW, cropH, x, y;
-      if (imageAspect > cropAspect) {
-        cropH = decodedFinal.height;
-        cropW = (decodedFinal.height * cropAspect).round();
-        x = (decodedFinal.width - cropW) ~/ 2;
-        y = 0;
-      } else {
-        cropW = decodedFinal.width;
-        cropH = (decodedFinal.width / cropAspect).round();
-        x = 0;
-        y = (decodedFinal.height - cropH) ~/ 2;
-      }
-      if (cropW >= 10 && cropH >= 10) {
-        source = img.copyCrop(decodedFinal, x: x, y: y, width: cropW, height: cropH);
-      }
-    }
-  }
-  var processed = _processBase(source, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
-  if (hdrLook) processed = hdrToneMap(processed);
+  // Crop in memory, in the upright viewfinder, then turn a photo that
+  // was taken with the phone held sideways.
+  if (cropAspect != null) source = _cropToAspect(source, cropAspect);
+  if (quarterTurns % 4 != 0) source = img.copyRotate(source, angle: 90 * (quarterTurns % 4));
+  // Detail work runs on the clean photo, before the film look. It
+  // used to run last, where it sharpened the grain and turned white
+  // instant borders grey.
+  if (hdrLook) source = hdrToneMap(source);
+  if (sharpen) source = sharpenImage(source, amount: sharpenAmount);
+  var processed = processBase(source, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled, lutIntensity: lutIntensity);
   if (doubleExposureBytes != null) {
     final second = img.decodeImage(doubleExposureBytes);
     if (second != null) {
-      final secondBase = _processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled);
+      final secondBase = processBase(second, filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, fisheye: fisheye, lightLeak: lightLeak, dust: dust, prism: prism, colorFlash: colorFlash, nd: nd, beauty: beauty, starburst: starburst, grainScale: grainScale, grainEnabled: grainEnabled, lutIntensity: lutIntensity);
       processed = blendImages(processed, secondBase);
     }
   }
-  if (lutIntensity < 1.0) {
-    final original = (source.width == processed.width && source.height == processed.height)
-        ? source
-        : img.copyResize(source, width: processed.width, height: processed.height);
-    final blended = img.Image(width: processed.width, height: processed.height, numChannels: 4);
-    for (var y = 0; y < processed.height; y++) {
-      for (var x = 0; x < processed.width; x++) {
-        final a = processed.getPixel(x, y);
-        final b = original.getPixel(x, y);
-        blended.setPixelRgba(x, y, a.r * lutIntensity + b.r * (1 - lutIntensity), a.g * lutIntensity + b.g * (1 - lutIntensity), a.b * lutIntensity + b.b * (1 - lutIntensity), 255);
-      }
-    }
-    processed = blended;
-  }
-  if (sharpen) processed = sharpenImage(processed, amount: sharpenAmount);
   processed = _applyFrame(processed, filter);
   if (dateStamp && dateText != null && dateText.isNotEmpty) {
     _drawStamp(processed, dateText);
@@ -1017,27 +920,37 @@ Uint8List processPhotoBytes(
   return Uint8List.fromList(img.encodeJpg(processed, quality: 95));
 }
 
+/// Two-column collage. Every cell has the same size and photos are
+/// centre-cropped to fill it, never stretched. The output stays under
+/// about 24 megapixels and photos are decoded one at a time, so a
+/// collage of many full-size photos cannot run the app out of memory.
 Uint8List makeCollage(List<Uint8List> photos) {
   if (photos.isEmpty) {
     throw ArgumentError('Need at least one photo for a collage');
   }
-  final decoded = photos.map((b) {
-    final image = img.decodeImage(b);
-    if (image == null) throw ArgumentError('Could not decode photo');
-    return image;
-  }).toList();
-  final pw = decoded.map((i) => i.width).reduce((a, b) => a < b ? a : b);
-  final ph = decoded.map((i) => i.height).reduce((a, b) => a < b ? a : b);
+  var pw = 1 << 30, ph = 1 << 30;
+  for (final bytes in photos) {
+    final info = img.findDecoderForData(bytes)?.startDecode(bytes);
+    if (info == null) throw ArgumentError('Could not decode photo');
+    pw = math.min(pw, info.width);
+    ph = math.min(ph, info.height);
+  }
   const cols = 2;
-  final rows = (decoded.length + cols - 1) ~/ cols;
+  final rows = (photos.length + cols - 1) ~/ cols;
+  final pixels = pw * cols * ph * rows;
+  const maxPixels = 24000000;
+  if (pixels > maxPixels) {
+    final shrink = math.sqrt(maxPixels / pixels);
+    pw = math.max(1, (pw * shrink).floor());
+    ph = math.max(1, (ph * shrink).floor());
+  }
   const gap = 6;
   final out = img.Image(width: pw * cols + gap * (cols - 1), height: ph * rows + gap * (rows - 1), numChannels: 4);
   img.fill(out, color: img.ColorRgb8(0, 0, 0));
-  for (var i = 0; i < decoded.length; i++) {
-    final small = img.copyResize(decoded[i], width: pw, height: ph);
-    final col = i % cols;
-    final row = i ~/ cols;
-    img.compositeImage(out, small, dstX: col * (pw + gap), dstY: row * (ph + gap));
+  for (var i = 0; i < photos.length; i++) {
+    final decoded = img.decodeImage(photos[i]);
+    if (decoded == null) throw ArgumentError('Could not decode photo');
+    img.compositeImage(out, _coverResize(decoded, pw, ph), dstX: (i % cols) * (pw + gap), dstY: (i ~/ cols) * (ph + gap));
   }
   return Uint8List.fromList(img.encodeJpg(out, quality: 92));
 }
@@ -1122,17 +1035,15 @@ List<double> livePreviewMatrix(
   return m;
 }
 
-/// FFmpeg filter chain for recorded video, approximating _colourPass
-/// with the same per-filter parameters, so a video saved in Video mode
-/// looks like the filtered live preview instead of raw camera output.
-/// This is an approximation, not a pixel-identical copy of the photo
-/// path: it has no per-pixel grain seed, no frame borders, and no
-/// Darkroom post effects (light leak, dust, prism, fisheye, starburst).
-/// LUT intensity scales every effect toward the original, so 0 means
-/// no filter and 1 means the full filter. Grain and vignette are
-/// included, VHS gets horizontal scanlines, mono filters get
-/// saturation 0 through eq. Used only to build the ffmpeg -vf string;
-/// it never runs ffmpeg itself, so it is safe to unit test.
+/// FFmpeg filter chain for recorded video. The colour is the live
+/// preview matrix, split into the two steps ffmpeg can run: a channel
+/// mix, then a gain and offset per channel. The chain used to go
+/// through eq and colorbalance, which brightened every faded filter
+/// and barely applied temperature, so a saved video did not match its
+/// own preview. Grain, vignette, and VHS scanlines are added on top.
+/// Videos get no frame borders and no Darkroom effects. Only builds
+/// the -vf string, it never runs ffmpeg itself.
+/// [quarterTurns] turns a video recorded with the phone held sideways.
 String ffmpegVideoFilter(
   RetroFilter filter, {
   double tempAdjust = 0,
@@ -1140,31 +1051,31 @@ String ffmpegVideoFilter(
   double exposureAdjust = 0,
   double saturationAdjust = 0,
   double lutIntensity = 1.0,
+  int quarterTurns = 0,
 }) {
   final params = _params[filter]!;
   final lut = lutIntensity.clamp(0.0, 1.0);
-  final sat = (1 + (params.saturation + saturationAdjust - 1) * lut).clamp(0.0, 2.0);
-  // Fade pulls values toward mid grey: model it as a contrast pull
-  // toward 1 plus a small brightness lift toward 32/255.
-  final fade = params.fade * lut;
-  final contrast = (1 + (params.contrast - 1) * lut) * (1 - fade);
-  final bright = ((params.brightness + exposureAdjust * 20) * lut + fade * 32) / 255;
-  final temp = (params.temp + tempAdjust) * lut;
-  final tint = tintAdjust * lut;
-  String num(double v) => v.toStringAsFixed(3);
-  final parts = <String>[
-    'eq=brightness=${num(bright.clamp(-1.0, 1.0))}:contrast=${num(contrast.clamp(0.0, 2.0))}:saturation=${num(sat)}',
-    'colorbalance=rs=${num((temp * 0.08 + tint * 0.03).clamp(-1.0, 1.0))}:gs=${num((-tint * 0.06).clamp(-1.0, 1.0))}:bs=${num((-temp * 0.08 + tint * 0.03).clamp(-1.0, 1.0))}',
-  ];
-  if (params.vignette * lut >= 0.18) {
-    parts.add('vignette');
-  }
+  final m = livePreviewMatrix(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lut);
+  // Every row of the matrix has the same sum, the overall gain. With
+  // that divided out, the mix keeps grey as grey and cannot clip it.
+  final gain = m[0] + m[1] + m[2];
+  String num(double v) => v.toStringAsFixed(4);
+  final turns = quarterTurns % 4;
   final grain = (params.grain * lut).round();
-  if (grain >= 1) {
-    parts.add('noise=alls=$grain:allf=t');
-  }
-  if (filter == RetroFilter.vhsLook) {
-    parts.add('drawgrid=x=0:y=0:w=iw:h=3:t=1:c=black@0.15');
-  }
-  return parts.join(',');
+  return [
+    if (turns == 1) 'transpose=clock',
+    if (turns == 2) 'hflip,vflip',
+    if (turns == 3) 'transpose=cclock',
+    'format=gbrp',
+    'colorchannelmixer=rr=${num(m[0] / gain)}:rg=${num(m[1] / gain)}:rb=${num(m[2] / gain)}'
+        ':gr=${num(m[5] / gain)}:gg=${num(m[6] / gain)}:gb=${num(m[7] / gain)}'
+        ':br=${num(m[10] / gain)}:bg=${num(m[11] / gain)}:bb=${num(m[12] / gain)}',
+    "lutrgb=r='clip(val*${num(gain)}+${num(m[4])},0,255)'"
+        ":g='clip(val*${num(gain)}+${num(m[9])},0,255)'"
+        ":b='clip(val*${num(gain)}+${num(m[14])},0,255)'",
+    'format=yuv420p',
+    if (params.vignette * lut >= 0.18) 'vignette',
+    if (grain >= 1) 'noise=alls=$grain:allf=t',
+    if (filter == RetroFilter.vhsLook && lut > 0) 'drawgrid=x=0:y=0:w=iw:h=3:t=1:c=black@0.15',
+  ].join(',');
 }

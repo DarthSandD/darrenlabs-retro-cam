@@ -18,6 +18,7 @@ import 'package:ffmpeg_kit_flutter_new/return_code.dart';
 import 'package:gal/gal.dart';
 import 'package:video_player/video_player.dart';
 
+import 'camera_engine.dart';
 import 'camera_icons.dart';
 import 'filters.dart';
 import 'spring.dart';
@@ -66,14 +67,33 @@ Future<Directory> _galleryDir() async {
   return dir;
 }
 
+/// Bumped whenever a photo or video lands in the Album folder, so an
+/// open Album picks up saves that finish in the background.
+final ValueNotifier<int> albumRevision = ValueNotifier<int>(0);
+
+/// How often each saved photo was edited. Editing keeps the file name,
+/// and Flutter caches images by name, so tiles and the viewer use this
+/// in their keys to show the new version.
+final Map<String, int> _editVersions = {};
+
+/// Delete a camera or picker file once its photo is saved. Only ever
+/// touches the app's own cache folder. Without this every shot left
+/// its original behind, three of them with HDR on.
+Future<void> _deleteTemp(String path) async {
+  try {
+    final cache = await getTemporaryDirectory();
+    if (path.startsWith('${cache.path}/')) await File(path).delete();
+  } catch (_) {}
+}
+
 /// Save a copy to the phone's Photos library (MediaStore, album
 /// Camellia), so a saved photo or video shows up in the phone gallery
 /// immediately instead of living only inside Camellia's private
 /// documents folder. Never throws: a gallery failure must not lose
 /// the in-app save, which already happened before this is called.
-Future<bool> _savePhotoToPhoneGallery(Uint8List bytes, String name) async {
+Future<bool> _savePhotoToPhoneGallery(String path) async {
   try {
-    await Gal.putImageBytes(bytes, name: name, album: 'Camellia');
+    await Gal.putImage(path, album: 'Camellia');
     return true;
   } catch (_) {
     return false;
@@ -89,15 +109,6 @@ Future<bool> _saveVideoToPhoneGallery(String path) async {
   }
 }
 
-/// Atomically replace [dest] with [filtered]: move the original
-/// aside first (a .bak name, invisible to the Album listing), move
-/// the filtered file into place, and delete the backup only on
-/// success. On any failure the original is restored and the temp is
-/// cleaned up, so the user keeps the unfiltered recording instead
-/// of losing everything. Returns true when the filtered file is in
-/// place, false when the original was kept. Throws only when the
-/// original itself could not be restored, which the caller reports
-/// as a failed save.
 /// Lens name for a zoom ratio. Top-level and public so unit tests in
 /// another library can check the mapping: below 1x is the ultra-wide,
 /// 1x is wide, 2-3x is tele, 5x and up is super tele.
@@ -106,31 +117,6 @@ String lensNameForZoom(double zoom) {
   if (zoom < 1.5) return 'Wide';
   if (zoom < 4.0) return 'Tele';
   return 'Super tele';
-}
-
-Future<bool> atomicReplaceVideo(File dest, File filtered) async {
-  final backup = File('${dest.path}.bak');
-  try {
-    await dest.rename(backup.path);
-    await filtered.rename(dest.path);
-    await backup.delete();
-    return true;
-  } catch (_) {
-    if (await backup.exists()) {
-      try {
-        await backup.rename(dest.path);
-      } catch (_) {}
-    }
-    if (await filtered.exists()) {
-      try {
-        await filtered.delete();
-      } catch (_) {}
-    }
-    if (!await dest.exists()) {
-      throw StateError('Video replace failed and original could not be restored');
-    }
-    return false;
-  }
 }
 
 /// Apply the recorded filter to a video file with ffmpeg, writing to
@@ -146,6 +132,7 @@ Future<bool> _applyVideoFilter(
   double exposureAdjust = 0,
   double saturationAdjust = 0,
   double lutIntensity = 1.0,
+  int quarterTurns = 0,
 }) async {
   try {
     final session = await FFmpegKit.executeWithArguments([
@@ -153,7 +140,7 @@ Future<bool> _applyVideoFilter(
       '-i',
       inputPath,
       '-vf',
-      ffmpegVideoFilter(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lutIntensity),
+      ffmpegVideoFilter(filter, tempAdjust: tempAdjust, tintAdjust: tintAdjust, exposureAdjust: exposureAdjust, saturationAdjust: saturationAdjust, lutIntensity: lutIntensity, quarterTurns: quarterTurns),
       '-c:v',
       'libx264',
       '-preset',
@@ -163,6 +150,10 @@ Future<bool> _applyVideoFilter(
       '-pix_fmt',
       'yuv420p',
       '-an',
+      '-movflags',
+      '+faststart',
+      '-f',
+      'mp4',
       outputPath,
     ]);
     final rc = await session.getReturnCode();
@@ -265,46 +256,38 @@ int modifiedMillis(File file) {
 Future<Uint8List> capImageBytes(Uint8List bytes, {int maxDim = 4000}) async {
   final dims = _headerDimensions(bytes);
   if (dims != null && dims.$1 <= maxDim && dims.$2 <= maxDim) return bytes;
-  // Only one target dimension at a time: passing both width and
-  // height makes the codec stretch the image to exactly that box
-  // instead of preserving aspect (caught by the cap test, which
-  // got a square 4000x4000 from an 8000x4000 source). With the
-  // header known, target the longest edge. Without it, target the
-  // width first and re-decode by height if the result is still
-  // too tall; both decodes stay bounded by maxDim.
-  Future<ui.Image> decodeCapped({int? targetWidth, int? targetHeight}) async {
-    final codec = await ui.instantiateImageCodec(bytes, targetWidth: targetWidth, targetHeight: targetHeight);
-    return (await codec.getNextFrame()).image;
-  }
-
-  ui.Image image;
-  if (dims != null) {
-    image = await decodeCapped(
-      targetWidth: dims.$1 >= dims.$2 ? maxDim : null,
-      targetHeight: dims.$1 >= dims.$2 ? null : maxDim,
-    );
-  } else {
-    image = await decodeCapped(targetWidth: maxDim);
-    if (image.height > maxDim) {
-      image.dispose();
-      image = await decodeCapped(targetHeight: maxDim);
-    }
-  }
+  // The codec reports the real size before decoding, so the cap also
+  // holds for formats whose header we do not parse. Only the longest
+  // edge is given a target: passing both stretches the picture.
+  final buffer = await ui.ImmutableBuffer.fromUint8List(bytes);
+  final codec = await ui.instantiateImageCodecWithSize(buffer, getTargetSize: (w, h) {
+    if (w <= maxDim && h <= maxDim) return const ui.TargetImageSize();
+    return w >= h ? ui.TargetImageSize(width: maxDim) : ui.TargetImageSize(height: maxDim);
+  });
+  final image = (await codec.getNextFrame()).image;
+  codec.dispose();
+  // Always re-encode from here. A small photo in a format the filter
+  // pipeline cannot read, such as HEIC from a Samsung gallery, used to
+  // be passed through as it was and then failed to import.
   try {
-    // Unknown format that turns out small: keep the original bytes,
-    // no quality loss from a needless re-encode.
-    if (dims == null && image.width <= maxDim && image.height <= maxDim) return bytes;
-    final png = await image.toByteData(format: ui.ImageByteFormat.png);
-    if (png == null) throw StateError('Could not read image');
-    final decoded = img.decodeImage(png.buffer.asUint8List());
-    if (decoded == null) throw StateError('Could not decode image');
-    final fitted = decoded.width > maxDim || decoded.height > maxDim
-        ? (decoded.width >= decoded.height ? img.copyResize(decoded, width: maxDim) : img.copyResize(decoded, height: maxDim))
-        : decoded;
-    return Uint8List.fromList(img.encodeJpg(fitted, quality: 92));
+    final width = image.width;
+    final height = image.height;
+    final rgba = await image.toByteData(format: ui.ImageByteFormat.rawStraightRgba);
+    if (rgba == null) throw StateError('Could not read image');
+    return await compute(_encodeCappedJob, (rgba: rgba, width: width, height: height, maxDim: maxDim));
   } finally {
     image.dispose();
   }
+}
+
+Uint8List _encodeCappedJob(({ByteData rgba, int width, int height, int maxDim}) job) {
+  final decoded = img.Image.fromBytes(width: job.width, height: job.height, bytes: job.rgba.buffer, numChannels: 4);
+  final fitted = decoded.width > job.maxDim || decoded.height > job.maxDim
+      ? (decoded.width >= decoded.height
+          ? img.copyResize(decoded, width: job.maxDim, interpolation: img.Interpolation.average)
+          : img.copyResize(decoded, height: job.maxDim, interpolation: img.Interpolation.average))
+      : decoded;
+  return Uint8List.fromList(img.encodeJpg(fitted, quality: 95));
 }
 
 Future<Set<String>> _loadFavoriteNames() async {
@@ -321,7 +304,28 @@ Future<Set<String>> _loadFavoriteNames() async {
 Future<void> _saveFavoriteNames(Set<String> names) async {
   try {
     final dir = await _galleryDir();
-    await File('${dir.path}/favorites.json').writeAsString(jsonEncode(names.toList()));
+    await writeFileAtomically(File('${dir.path}/favorites.json'), utf8.encode(jsonEncode(names.toList())));
+  } catch (_) {}
+}
+
+/// Cameras the user hid with a long press. Kept on disk and shared by
+/// the picker and the viewfinder strip. They used to live inside the
+/// picker page only, so hiding a camera never reached the strip.
+final Set<RetroFilter> _hiddenFilters = {};
+
+Future<void> _loadHiddenFilters() async {
+  try {
+    final file = File('${(await _galleryDir()).path}/hidden_cameras.json');
+    if (!await file.exists()) return;
+    final decoded = jsonDecode(await file.readAsString());
+    if (decoded is List) _hiddenFilters.addAll(RetroFilter.values.where((f) => decoded.contains(f.name)));
+  } catch (_) {}
+}
+
+Future<void> _saveHiddenFilters() async {
+  try {
+    final names = _hiddenFilters.map((f) => f.name).toList();
+    await writeFileAtomically(File('${(await _galleryDir()).path}/hidden_cameras.json'), utf8.encode(jsonEncode(names)));
   } catch (_) {}
 }
 
@@ -535,89 +539,46 @@ class _LiquidGlassContainerState extends State<LiquidGlassContainer> {
   }
 }
 
-// Thumb processing on an isolate, so the main thread never blocks while
-// thumbs are built. That was a major cause of picker first-open and scroll
-// lag: 39 filters at 256x256 on the UI thread, during navigation.
-Uint8List _thumbIsolateJob(Map<String, Object> job) {
-  final bytes = job['bytes'] as Uint8List;
-  final index = job['index'] as int;
-  // Cards show thumbs at 64px, so filtering a 256px sample wastes
-  // about 4x the pixel work per thumb, 39 times, while the user
-  // scrolls. Downscale to 128px first: still twice the display
-  // size, a quarter of the filter cost.
-  // Thumbs are colour only, no frame: a white instant border or a
-  // golf grid behind the card icon made the card look off-balance
-  // (the frame is asymmetric once cover-cropped to a square), and
-  // the icon itself already shows the multi-lens or instant idea.
-  // Saved photos still get their full frame.
-  final decoded = img.decodeImage(bytes);
-  if (decoded == null) return processPhotoBytes(bytes, RetroFilter.values[index]);
-  final small = img.copyResize(decoded, width: 128);
-  final coloured = applyFilter(small, RetroFilter.values[index], border: false);
-  return Uint8List.fromList(img.encodeJpg(coloured, quality: 80));
+// Thumbs for every filter, built once in a single isolate and shared by
+// the strip and the picker. Each page used to start 39 isolates of its
+// own every time it opened. Colour only, no frame: a white border
+// behind the icon made the card look off-balance. 128px is twice the
+// display size.
+List<Uint8List> _thumbsJob(Uint8List sample) {
+  final small = img.copyResize(img.decodeImage(sample)!, width: 128, interpolation: img.Interpolation.average);
+  return [for (final f in RetroFilter.values) Uint8List.fromList(img.encodeJpg(applyFilter(small, f, border: false), quality: 80))];
 }
 
-// Capture processing on an isolate, with the viewfinder filter and
-// settings only: no date stamp, no effects. Must be top-level, not a
-// closure, because compute only accepts top-level or static functions.
-// v42: HDR look and sharpening are on for capture, GCam / Samsung /
-// Apple target. Darkroom keeps its own job below, unchanged.
-Uint8List _captureIsolateJob(Map<String, Object> job) {
+Future<List<Uint8List>>? _thumbsFuture;
+
+Future<Map<RetroFilter, Uint8List>> _sharedThumbs() async {
+  try {
+    final thumbs = await (_thumbsFuture ??= compute(_thumbsJob, _samplePhotoBytes()));
+    return {for (final f in RetroFilter.values) f: thumbs[f.index]};
+  } catch (_) {
+    _thumbsFuture = null;
+    return {};
+  }
+}
+
+// Dart version of the native develop pass, for when the native engine
+// is unavailable or out of memory. Works on the base frame only.
+// Top-level, because compute only accepts top-level or static functions.
+Uint8List captureIsolateJob(({Uint8List bytes, PhotoSettings settings}) job) {
+  final s = job.settings;
   return processPhotoBytes(
-    job['bytes'] as Uint8List,
-    RetroFilter.values[job['filter'] as int],
-    tempAdjust: job['temp'] as double,
-    tintAdjust: job['tint'] as double,
-    exposureAdjust: job['exposure'] as double,
-    saturationAdjust: job['saturation'] as double,
-    lutIntensity: job['lut'] as double,
-    cropAspect: job['aspect'] as double?,
-    // v43: HDR look and sharpening moved out of this Dart isolate
-    // into the native Kotlin enhance pass, with enhancePhotoBytes
-    // as the Dart fallback. Same math either way, native is faster.
-    hdrLook: false,
-    sharpen: false,
+    job.bytes,
+    s.filter,
+    tempAdjust: s.temp,
+    tintAdjust: s.tint,
+    exposureAdjust: s.exposure,
+    saturationAdjust: s.saturation,
+    lutIntensity: s.lut,
+    cropAspect: s.aspect,
+    quarterTurns: s.quarterTurns,
+    hdrLook: true,
+    sharpen: true,
   );
-}
-
-// HDR bracket merge on an isolate. compute takes one argument, so
-// the bracket list travels as the job itself.
-Uint8List hdrFusionIsolateJob(List<Uint8List> bracketBytes) => mergeHdrBracketBytes(bracketBytes);
-
-// Dart fallback for the native enhance pass, on an isolate.
-Uint8List enhanceIsolateJob(Uint8List bytes) => enhancePhotoBytes(bytes);
-
-/// Native camera engine channel, v43 step 1. Kotlin in
-/// MainActivity.kt runs the HDR tone map plus unsharp mask on a
-/// background thread and reports real Camera2 capabilities.
-/// Returns null on any failure so capture falls back to Dart and
-/// a native problem can never lose a shot.
-const MethodChannel _nativeChannel = MethodChannel('com.darrenlabs.retrocam/native');
-
-Future<Uint8List?> _nativeEnhance(Uint8List bytes) async {
-  try {
-    final result = await _nativeChannel.invokeMethod<Uint8List>('enhancePhoto', <String, Object>{
-      'bytes': bytes,
-      'amount': 0.35,
-      'strength': 1.0,
-    });
-    return result;
-  } catch (_) {
-    return null;
-  }
-}
-
-/// Native aligned HDR merge, v44. Same alignment and fusion math
-/// as the Dart fallback, Kotlin speed. Null on any failure.
-Future<Uint8List?> _nativeMergeHdr(List<Uint8List> frames) async {
-  try {
-    final result = await _nativeChannel.invokeMethod<Uint8List>('mergeHdr', <String, Object>{
-      'frames': frames,
-    });
-    return result;
-  } catch (_) {
-    return null;
-  }
 }
 
 // Downscale for Darkroom preview, on an isolate, so opening Darkroom
@@ -626,7 +587,7 @@ Uint8List _downscaleTo720(Uint8List bytes) {
   try {
     final decoded = img.decodeImage(bytes);
     if (decoded == null || decoded.width <= 720) return bytes;
-    final resized = img.copyResize(decoded, width: 720);
+    final resized = img.copyResize(decoded, width: 720, interpolation: img.Interpolation.average);
     return Uint8List.fromList(img.encodeJpg(resized, quality: 70));
   } catch (_) {
     return bytes;
@@ -723,8 +684,7 @@ class PickerPage extends StatefulWidget {
 }
 
 class _PickerPageState extends State<PickerPage> {
-  final Set<RetroFilter> _hidden = {};
-  final Map<RetroFilter, Uint8List> _thumbs = {};
+  Map<RetroFilter, Uint8List> _thumbs = {};
 
   @override
   void initState() {
@@ -732,26 +692,9 @@ class _PickerPageState extends State<PickerPage> {
     _loadThumbs();
   }
 
-  // Thumbs load one filter at a time, on an isolate, after the first frame,
-  // so opening the picker and scrolling never block the UI thread.
-  // Glass cards show their dark base until a thumb is ready.
-  // Rebuilds are batched: the old code called setState for every one
-  // of the 39 thumbs, rebuilding every glass card and its BackdropFilter
-  // 39 times while the user was trying to scroll. Now a rebuild happens
-  // every 8 thumbs, and on the last one, so thumbs still appear
-  // progressively without the rebuild storm.
   Future<void> _loadThumbs() async {
-    final sample = _samplePhotoBytes();
-    var done = 0;
-    for (final f in RetroFilter.values) {
-      try {
-        final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
-        if (!mounted) return;
-        _thumbs[f] = thumb;
-        done++;
-        if (done % 8 == 0 || done == RetroFilter.values.length) setState(() {});
-      } catch (_) {}
-    }
+    final thumbs = await _sharedThumbs();
+    if (mounted) setState(() => _thumbs = thumbs);
   }
 
   @override
@@ -761,9 +704,12 @@ class _PickerPageState extends State<PickerPage> {
         title: const Text('Camellia', style: TextStyle(fontWeight: FontWeight.bold, fontSize: 22, height: 1.2, letterSpacing: 0.5)),
         backgroundColor: Colors.black,
         actions: [
-          if (_hidden.isNotEmpty)
+          if (_hiddenFilters.isNotEmpty)
             TextButton(
-              onPressed: () => setState(_hidden.clear),
+              onPressed: () {
+                setState(_hiddenFilters.clear);
+                _saveHiddenFilters();
+              },
               child: const Text('Show all'),
             ),
           IconButton(
@@ -843,14 +789,17 @@ class _PickerPageState extends State<PickerPage> {
                             runAlignment: WrapAlignment.center,
                             spacing: 12,
                             runSpacing: 16,
-                            children: RetroFilter.values.where((f) => f.category == category && !_hidden.contains(f)).map((filter) {
+                            children: RetroFilter.values.where((f) => f.category == category && !_hiddenFilters.contains(f)).map((filter) {
                               return _cameraCard(
                                 filter: filter,
                                 selected: false,
                                 thumb: _thumbs[filter],
                                 width: cardWidth,
                                 onTap: () => Navigator.of(context).pop(filter),
-                                onLongPress: () => setState(() => _hidden.add(filter)),
+                                onLongPress: () {
+                                  setState(() => _hiddenFilters.add(filter));
+                                  _saveHiddenFilters();
+                                },
                               );
                             }).toList(),
                           );
@@ -885,11 +834,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   bool _videoMode = false;
   bool _recording = false;
   DateTime? _recordStart;
-  late RetroFilter _recordFilter;
-  double _recordTemp = 0;
-  double _recordExposure = 0;
-  double _recordSaturation = 0;
-  double _recordLut = 1.0;
+  PhotoSettings? _recordSettings;
   bool _showStrip = false;
   late final AnimationController _menuController;
   late final AnimationController _shutterController;
@@ -915,7 +860,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   double _padX = 0.5;
   double _padY = 0.5;
   double _lutIntensity = 1.0;
-  final Map<RetroFilter, Uint8List> _thumbs = {};
+  Map<RetroFilter, Uint8List> _thumbs = {};
   List<CameraDescription> _cameras = [];
   CameraController? _controller;
   int _cameraIndex = 0;
@@ -938,6 +883,19 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   double _minExposureOffset = 0;
   double _maxExposureOffset = 0;
   DateTime _lastZoomAt = DateTime.fromMillisecondsSinceEpoch(0);
+  late final LatestOnly<double> _zoom = LatestOnly((z) async => _controller?.setZoomLevel(z));
+  // Camera start and stop run one at a time: two overlapping starts
+  // left a running camera that nothing pointed at any more.
+  final SerialQueue _cameraOps = SerialQueue();
+  bool _initializing = false;
+  // Photos develop in the background, so the shutter is ready again as
+  // soon as the camera is. Videos have their own queue, because one
+  // can take minutes. Waiting jobs only hold file paths, not pixels.
+  final SerialQueue _photoQueue = SerialQueue();
+  final SerialQueue _videoQueue = SerialQueue();
+  int _pendingSaves = 0;
+  int _countdownToken = 0;
+  Timer? _thumbTimer;
 
   @override
   void initState() {
@@ -946,12 +904,17 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     _menuController = AnimationController(vsync: this, value: 0, duration: const Duration(milliseconds: 400));
     _shutterController = AnimationController(vsync: this, value: 1.0, duration: const Duration(milliseconds: 500));
     _initCamera();
+    _loadHiddenFilters().then((_) {
+      if (mounted) setState(() {});
+    });
+    _galleryDir().then(recoverStrandedVideos).then((n) {
+      if (n > 0) albumRevision.value++;
+    }).catchError((_) {});
     // v42 smoothness: thumbs used to start in initState at the same
     // moment as the camera, competing for isolates while the preview
     // was trying to come up. Defer them past the first frame.
-    WidgetsBinding.instance.addPostFrameCallback((_) async {
-      await Future<void>.delayed(const Duration(milliseconds: 500));
-      if (mounted) _loadThumbs();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _thumbTimer = Timer(const Duration(milliseconds: 500), _loadThumbs);
     });
   }
 
@@ -961,38 +924,55 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     // Re-apply it when the app comes back, or some phones drop
     // back to 60 Hz after resume and the preview feels laggy.
     if (state == AppLifecycleState.resumed) {
-      try {
-        FlutterDisplayMode.setHighRefreshRate();
-      } catch (_) {}
+      FlutterDisplayMode.setHighRefreshRate().catchError((_) {});
+      _reviveCamera();
+    } else if (state == AppLifecycleState.hidden || state == AppLifecycleState.paused) {
+      // The system takes the camera away in the background. Finish the
+      // recording now, while the app can still save it, and do not fire
+      // a self-timer into a closed camera.
+      _countdownToken++;
+      if (_recording) _stopRecording();
     }
   }
 
-  // Batched rebuilds, same reason as the picker: 39 per-thumb setStates
-  // rebuilt the whole viewfinder, including the live camera preview,
-  // while the user was switching sections. Now every 8 thumbs, and last.
+  /// Back in the foreground: retry a camera that failed to start once
+  /// permission is there, and switch the light back on. Only checks the
+  /// permission, never asks: closing the system dialog also counts as
+  /// coming back, so asking here would loop.
+  Future<void> _reviveCamera() async {
+    try {
+      if (_controller != null) {
+        if (_flash) await _applyFlash(_controller!);
+      } else if (_error != null && !_initializing && await Permission.camera.isGranted) {
+        await _initCamera();
+      }
+    } catch (_) {}
+  }
+
+  /// Off first, then on. The camera plugin remembers that the light was
+  /// on even after the camera closed, and then ignores the request to
+  /// turn it on, so the light stayed dark after a lens switch.
+  Future<void> _applyFlash(CameraController controller) async {
+    await controller.setFlashMode(FlashMode.off);
+    if (_flash) await controller.setFlashMode(FlashMode.torch);
+  }
+
   Future<void> _loadThumbs() async {
-    final sample = _samplePhotoBytes();
-    var done = 0;
-    for (final f in RetroFilter.values) {
-      try {
-        final thumb = await compute(_thumbIsolateJob, {'bytes': sample, 'index': f.index});
-        if (!mounted) return;
-        _thumbs[f] = thumb;
-        done++;
-        if (done % 8 == 0 || done == RetroFilter.values.length) setState(() {});
-      } catch (_) {}
-    }
+    final thumbs = await _sharedThumbs();
+    if (mounted) setState(() => _thumbs = thumbs);
   }
 
   Future<void> _initCamera() async {
+    if (_initializing) return;
+    _initializing = true;
     try {
       // A fresh install has no Camera permission until it is asked for.
       // Without this, camera initialize fails and the preview stays black.
       try {
-        // Never let a permission prompt hang the preview forever: if the
-        // plugin does not answer in 5s, fall through to camera initialize,
-        // which will report its own error with a Grant button.
-        final statuses = await [Permission.camera, Permission.microphone].request().timeout(const Duration(seconds: 5), onTimeout: () => <Permission, PermissionStatus>{});
+        // No timeout: this waits for a person. The old 5 second limit
+        // gave up while the system dialog was still open and showed a
+        // camera error on top of a permission that was then granted.
+        final statuses = await [Permission.camera, Permission.microphone].request();
         if (statuses[Permission.camera] != null && statuses[Permission.camera] != PermissionStatus.granted) {
           // A permanent denial used to be a dead end: the Grant
           // button just re-requested forever, and the system never
@@ -1020,33 +1000,39 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
         _permissionPermanentlyDenied = false;
       });
       if (cameras.isNotEmpty) {
-        await _startCamera(0);
+        final back = cameras.indexWhere((c) => c.lensDirection == CameraLensDirection.back);
+        await _startCamera(back < 0 ? 0 : back);
       }
     } catch (e) {
       if (mounted) setState(() => _error = 'Camera unavailable: $e');
+    } finally {
+      _initializing = false;
     }
   }
 
   Future<void> _restartCamera() async {
-    if (!mounted) return;
-    // Dispose before dropping: the old code nulled the controller
-    // without disposing it, so the old CameraX session leaked and
-    // repeated restarts could exhaust camera sessions.
-    final old = _controller;
-    await old?.dispose();
-    if (!mounted) return;
-    setState(() {
-      _controller = null;
-      _error = null;
-    });
-    await _initCamera();
+    // A restart closes the camera, which would end a recording or a
+    // shot in progress without saving it.
+    if (!mounted || _busy || _recording || _initializing) return;
+    setState(() => _error = null);
+    if (_cameras.isEmpty) {
+      await _initCamera();
+    } else {
+      await _startCamera(_cameraIndex);
+    }
     if (mounted && _controller != null) {
-      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Camera restarted: ${_cameras[_cameraIndex].name}')));
+      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Camera restarted')));
     }
   }
 
-  Future<void> _startCamera(int index) async {
+  Future<void> _startCamera(int index) => _cameraOps.add(() => _startCameraNow(index));
+
+  Future<void> _startCameraNow(int index) async {
+    if (!mounted) return;
+    // Take the old controller off the screen before closing it: a
+    // rebuild in between would draw a closed camera and throw.
     final old = _controller;
+    if (old != null) setState(() => _controller = null);
     await old?.dispose();
     // Clarity ladder, v42, correcting v41: the plugin docs say
     // veryHigh is about 1080p, ultraHigh is about 2160p, and max
@@ -1066,20 +1052,16 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       final attempt = CameraController(_cameras[index], preset, enableAudio: false);
       try {
         await attempt.initialize();
-        await attempt.setFlashMode(_flash ? FlashMode.torch : FlashMode.off);
         controller = attempt;
         break;
       } catch (e) {
         lastError = e;
-        await attempt.dispose();
+        try {
+          await attempt.dispose();
+        } catch (_) {}
       }
     }
     if (controller == null) {
-      // Clear the state controller too: _startCamera already disposed
-      // the old controller above, but _controller still pointed at
-      // it, and a disposed controller still reports isInitialized,
-      // so the build branch rendered a black, stuck preview until
-      // Restart. Nulling it shows the error UI instead.
       if (mounted) {
         setState(() {
           _controller = null;
@@ -1088,6 +1070,11 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       }
       return;
     }
+    // Outside the loop above: a front camera without a light must not
+    // look like a camera that cannot start.
+    try {
+      await _applyFlash(controller);
+    } catch (_) {}
     var minZoom = 1.0;
     var maxZoom = 4.0;
     try {
@@ -1117,7 +1104,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       _zoomLevel = 1.0;
       _zoomBase = 1.0;
       _minZoom = minZoom;
-      _maxZoom = maxZoom > minZoom ? maxZoom : 4.0;
+      _maxZoom = maxZoom >= minZoom ? maxZoom : minZoom;
       _minExposureOffset = minEv;
       _maxExposureOffset = maxEv;
     });
@@ -1125,6 +1112,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
 
   @override
   void dispose() {
+    _thumbTimer?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     _menuController.dispose();
     _shutterController.dispose();
@@ -1174,54 +1162,105 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     });
   }
 
+  PhotoSettings _currentSettings({double? aspect, int quarterTurns = 0}) => PhotoSettings(
+        filter: _filter,
+        temp: _temp,
+        tint: _tint,
+        exposure: _exposure,
+        saturation: _saturationAdjust,
+        lut: _lutIntensity,
+        aspect: aspect,
+        quarterTurns: quarterTurns,
+        night: _nightMode,
+      );
+
+  /// Quarter turns to apply to a shot. The front camera looks the other
+  /// way, so it turns the other way.
+  Future<int> _captureTurns(CameraController controller) async {
+    final turns = await nativeDeviceTurns();
+    return controller.description.lensDirection == CameraLensDirection.front ? (4 - turns) % 4 : turns;
+  }
+
+  void _showMessage(String text) {
+    if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(text)));
+  }
+
+  /// Count a background save, so the Album button can show it.
+  Future<void> _trackSave(Future<void> save) async {
+    if (mounted) setState(() => _pendingSaves++);
+    try {
+      await save;
+    } finally {
+      if (mounted) setState(() => _pendingSaves--);
+    }
+  }
+
   Future<void> _startRecording() async {
     final controller = _controller;
-    if (controller == null || !controller.value.isInitialized) return;
+    if (controller == null || !controller.value.isInitialized || _busy) return;
+    setState(() => _busy = true);
     try {
+      final settings = _currentSettings(quarterTurns: await _captureTurns(controller));
       await controller.startVideoRecording();
+      if (!mounted) return;
+      setState(() {
+        _recording = true;
+        _recordStart = DateTime.now();
+        _recordSettings = settings;
+      });
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Video failed to start: $e')));
-      return;
+      _showMessage('Video failed to start: $e');
+    } finally {
+      if (mounted) setState(() => _busy = false);
     }
-    if (!mounted) return;
-    setState(() {
-      _recording = true;
-      _recordStart = DateTime.now();
-      _recordFilter = _filter;
-      _recordTemp = _temp;
-      _recordExposure = _exposure;
-      _recordSaturation = _saturationAdjust;
-      _recordLut = _lutIntensity;
-    });
+    // The app went to the background while the recording was starting.
+    final state = WidgetsBinding.instance.lifecycleState;
+    if (_recording && (state == AppLifecycleState.hidden || state == AppLifecycleState.paused)) {
+      await _stopRecording();
+    }
   }
 
   Future<void> _stopRecording() async {
     final controller = _controller;
-    if (controller == null) return;
-    if (mounted) setState(() => _busy = true);
+    final settings = _recordSettings;
+    if (controller == null || settings == null || _busy) return;
+    setState(() => _busy = true);
     try {
       final file = await controller.stopVideoRecording();
       final dir = await _galleryDir();
       final dest = File('${dir.path}/video_${DateTime.now().millisecondsSinceEpoch}.mp4');
-      await File(file.path).copy(dest.path);
-      final filtered = File('${dest.path}.filtered.mp4');
-      final ok = await _applyVideoFilter(dest.path, filtered.path, _recordFilter, tempAdjust: _recordTemp, exposureAdjust: _recordExposure, saturationAdjust: _recordSaturation, lutIntensity: _recordLut);
-      if (ok) {
-        await atomicReplaceVideo(dest, filtered);
-      } else if (await filtered.exists()) {
-        await filtered.delete();
+      try {
+        await File(file.path).rename(dest.path);
+      } on FileSystemException {
+        await File(file.path).copy(dest.path);
+        await _deleteTemp(file.path);
       }
-      final savedToPhotos = await _saveVideoToPhoneGallery(dest.path);
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Video saved to Album and Photos' : 'Video saved to Album')));
+      albumRevision.value++;
+      // The recording is safe in the Album from here. The filter runs
+      // behind it, so the camera is free for the next shot.
+      unawaited(_trackSave(_videoQueue.add(() => _filterVideo(dest, settings))));
     } catch (e) {
-      if (mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Video failed to save: $e')));
+      _showMessage('Video failed to save: $e');
+    } finally {
+      if (mounted) {
+        setState(() {
+          _recording = false;
+          _busy = false;
+        });
+      }
     }
-    if (mounted) {
-      setState(() {
-        _recording = false;
-        _busy = false;
-      });
-    }
+  }
+
+  Future<void> _filterVideo(File dest, PhotoSettings s) async {
+    _showMessage('Video saved. Adding the filter, keep Camellia open.');
+    final filtered = File('${dest.path}.tmp');
+    final ok = await _applyVideoFilter(dest.path, filtered.path, s.filter, tempAdjust: s.temp, tintAdjust: s.tint, exposureAdjust: s.exposure, saturationAdjust: s.saturation, lutIntensity: s.lut, quarterTurns: s.quarterTurns) && await atomicReplaceVideo(dest, filtered);
+    if (!ok && await filtered.exists()) await filtered.delete();
+    if (!await dest.exists()) return;
+    albumRevision.value++;
+    final savedToPhotos = await _saveVideoToPhoneGallery(dest.path);
+    final where = savedToPhotos ? 'Album and Photos' : 'Album';
+    _showMessage(ok ? 'Video saved to $where' : 'Filter failed. The original video is in $where');
   }
 
   // Label for a camera in the lens picker. The plugin only gives a
@@ -1244,12 +1283,8 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   String _currentLensLabel() => '${_lensLabel(_cameraIndex)} · ${lensNameForZoom(_zoomLevel)} ${_zoomLevel.toStringAsFixed(1)}x';
 
   Future<void> _showLensPicker() async {
-    if (_cameras.isEmpty) return;
-    // Zoom presets, kept to what the active lens actually supports:
-    // 0.5x only appears when the lens reports a minimum at or below
-    // it, and 10x only when the maximum reaches it.
-    const presets = [0.5, 1.0, 2.0, 3.0, 5.0, 10.0];
-    final available = presets.where((p) => p >= _minZoom - 0.01 && p <= _maxZoom + 0.01).toList();
+    if (_cameras.isEmpty || _busy || _recording) return;
+    final available = zoomPresets(_minZoom, _maxZoom);
     // Many phones expose only one logical back camera to the plugin
     // even when they carry several physical lenses, so the lens
     // choice on those phones IS the zoom: the camera system switches
@@ -1307,7 +1342,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                   children: [
                     for (final p in available)
                       ChoiceChip(
-                        label: Text('${lensNameForZoom(p)} · ${p}x'),
+                        label: Text('${lensNameForZoom(p)} · ${p.toStringAsFixed(1)}x'),
                         selected: (_zoomLevel - p).abs() < 0.05,
                         selectedColor: Colors.amber.shade300,
                         labelStyle: TextStyle(color: (_zoomLevel - p).abs() < 0.05 ? Colors.black : const Color(0xFFF2F2F7)),
@@ -1340,119 +1375,109 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       }
       return;
     }
-    final controller = _controller;
-    if (controller == null || !controller.value.isInitialized || _busy) return;
+    if (_countdown > 0) {
+      // A second tap during the self-timer cancels it.
+      _countdownToken++;
+      return;
+    }
+    if (_controller == null || !_controller!.value.isInitialized || _busy) return;
     // Read MediaQuery before any await, so no BuildContext is used
     // across an async gap.
     final screenAspectCap = MediaQuery.of(context).size.width / MediaQuery.of(context).size.height;
+    final aspect = [..._aspects, (screenAspectCap, 'FULL')][_aspectIndex].$1;
     // v42 shutter feedback: press the shutter scale at once, so the
-    // tap feels instant even though processing still takes seconds.
+    // tap feels instant.
     _springShutter(0.85, buttonSpring);
     setState(() => _busy = true);
     try {
-      if (_timerSeconds > 0) {
-        for (var i = _timerSeconds; i > 0; i--) {
-          if (!mounted) return;
-          setState(() => _countdown = i);
-          await Future<void>.delayed(const Duration(seconds: 1));
+      if (_timerSeconds > 0 && !await _runCountdown(_timerSeconds)) return;
+      final controller = _controller;
+      if (!mounted || controller == null) return;
+      final settings = _currentSettings(aspect: aspect, quarterTurns: await _captureTurns(controller));
+      final frames = await _takeFrames(controller, night: settings.night);
+      // The camera is done: hand over to the background and free the
+      // shutter. Editing lives in the Album viewer.
+      unawaited(_trackSave(_photoQueue.add(() => _savePhoto(frames, settings))));
+    } catch (e) {
+      _showMessage('Capture failed: $e');
+    } finally {
+      if (mounted) {
+        _springShutter(1.0, buttonSpring);
+        setState(() => _busy = false);
+      }
+    }
+  }
+
+  /// False when it was cancelled.
+  Future<bool> _runCountdown(int seconds) async {
+    final token = ++_countdownToken;
+    try {
+      for (var i = seconds; i > 0; i--) {
+        if (!mounted || token != _countdownToken) return false;
+        setState(() => _countdown = i);
+        await Future<void>.delayed(const Duration(seconds: 1));
+      }
+      return mounted && token == _countdownToken;
+    } finally {
+      if (mounted) setState(() => _countdown = 0);
+    }
+  }
+
+  /// Camera files for one photo, base frame first. The normal exposure
+  /// is taken first, so it matches the moment of the tap, and only its
+  /// failure fails the capture. Extra frames are a bonus.
+  Future<List<String>> _takeFrames(CameraController controller, {required bool night}) async {
+    final frames = [(await controller.takePicture()).path];
+    try {
+      if (night) {
+        for (var i = 0; i < 3; i++) {
+          frames.add((await controller.takePicture()).path);
         }
-        if (mounted) setState(() => _countdown = 0);
+      } else if (_hdrEnabled && _maxExposureOffset > _minExposureOffset) {
+        final offsets = hdrOffsets(await nativeExposureStats(frames.first), _minExposureOffset, _maxExposureOffset);
+        if (offsets.isNotEmpty) {
+          try {
+            for (final offset in offsets) {
+              await controller.setExposureOffset(offset);
+              // Let the preview settle on the new exposure.
+              await Future<void>.delayed(const Duration(milliseconds: 120));
+              frames.add((await controller.takePicture()).path);
+            }
+          } finally {
+            await controller.setExposureOffset(0);
+          }
+        }
       }
-      final captureAspects = [..._aspects, (screenAspectCap, 'FULL')];
-      // The aspect is cropped inside the isolate job now, in
-      // memory, so capture pays one JPEG encode instead of two.
-      // Capture saves straight away now: no Darkroom in between.
-      // The photo is processed with the current viewfinder filter
-      // and settings, saved to the Album and to phone Photos, and
-      // the viewfinder stays open. Editing moved to the Album
-      // viewer, where the Edit button opens Darkroom for a saved
-      // photo instead.
-      Uint8List bytes;
-      if (_hdrEnabled && _maxExposureOffset > _minExposureOffset) {
-        bytes = await _captureHdrBracket(controller);
-      } else {
-        final shot = await controller.takePicture();
-        bytes = await shot.readAsBytes();
-      }
-      if (!mounted) return;
-      await _saveCapturedPhoto(bytes, aspect: captureAspects[_aspectIndex].$1);
-    } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Capture failed: $e')));
-      }
-    } finally {
-      _springShutter(1.0, buttonSpring);
-      if (mounted) setState(() => _busy = false);
-    }
+    } catch (_) {}
+    return frames;
   }
 
-  // v42 bracketed HDR, GCam-style: 3 shots at -1.5, 0, +1.5 EV,
-  // clamped to the phone range, merged by exposure fusion on an
-  // isolate. A short settle delay lets auto-exposure land between
-  // shots. Any failure falls back to the middle frame, so HDR can
-  // never lose a shot. Known limit: no alignment, so hand shake
-  // between frames can ghost moving subjects.
-  Future<Uint8List> _captureHdrBracket(CameraController controller) async {
-    final offsets = [-1.5, 0.0, 1.5].map((e) => e.clamp(_minExposureOffset, _maxExposureOffset)).toList();
-    final frames = <Uint8List>[];
+  /// Develop and save one photo. Native engine first, Dart second, so
+  /// a native problem can never lose a shot.
+  Future<void> _savePhoto(List<String> frames, PhotoSettings settings) async {
     try {
-      for (final offset in offsets) {
-        try {
-          await controller.setExposureOffset(offset);
-        } catch (_) {}
-        await Future<void>.delayed(const Duration(milliseconds: 120));
-        final shot = await controller.takePicture();
-        frames.add(await shot.readAsBytes());
-      }
-    } finally {
-      try {
-        await controller.setExposureOffset(0);
-      } catch (_) {}
-    }
-    if (frames.length < 2) return frames.isNotEmpty ? frames.first : (await controller.takePicture()).readAsBytes();
-    // v44: native aligned merge first, Dart aligned merge as
-    // fallback, middle frame if both fail. HDR never loses a shot.
-    final nativeMerged = await _nativeMergeHdr(frames);
-    if (nativeMerged != null) return nativeMerged;
-    try {
-      return await compute(hdrFusionIsolateJob, frames);
-    } catch (_) {
-      return frames[frames.length ~/ 2];
-    }
-  }
-
-  Future<void> _saveCapturedPhoto(Uint8List bytes, {double? aspect}) async {
-    try {
-      final job = <String, Object>{
-        'bytes': bytes,
-        'filter': _filter.index,
-        'temp': _temp,
-        'tint': _tint,
-        'exposure': _exposure,
-        'saturation': _saturationAdjust,
-        'lut': _lutIntensity,
-      };
-      if (aspect != null) job['aspect'] = aspect;
-      final colourProcessed = await compute(
-        _captureIsolateJob,
-        job,
-      );
-      // v43 native enhance first, Dart fallback second. Either way
-      // the saved photo gets the same HDR look and sharpening v42
-      // shipped, native just does it faster and off the UI thread.
-      final Uint8List processed = (await _nativeEnhance(colourProcessed)) ??
-          await compute(enhanceIsolateJob, colourProcessed);
       final dir = await _galleryDir();
-      final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File('${dir.path}/$name').writeAsBytes(processed);
-      final savedToPhotos = await _savePhotoToPhoneGallery(processed, name.replaceAll('.jpg', ''));
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
+      var stamp = DateTime.now().millisecondsSinceEpoch;
+      while (await File('${dir.path}/retro_$stamp.jpg').exists()) {
+        stamp++;
       }
+      final dest = File('${dir.path}/retro_$stamp.jpg');
+      final tmp = File('${dest.path}.tmp');
+      if (await nativeDevelop(frames, tmp.path, settings)) {
+        await tmp.rename(dest.path);
+      } else {
+        if (await tmp.exists()) await tmp.delete();
+        final bytes = await capImageBytes(await File(frames.first).readAsBytes());
+        await writeFileAtomically(dest, await compute(captureIsolateJob, (bytes: bytes, settings: settings)));
+      }
+      albumRevision.value++;
+      for (final path in frames) {
+        await _deleteTemp(path);
+      }
+      final savedToPhotos = await _savePhotoToPhoneGallery(dest.path);
+      _showMessage(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album');
     } catch (e) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e')));
-      }
+      _showMessage('Save failed: $e');
     }
   }
 
@@ -1460,12 +1485,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     try {
       final picked = await ImagePicker().pickImage(source: ImageSource.gallery);
       if (picked == null || !mounted) return;
-      // Cap before processing: an imported gallery photo can be far
-      // larger than any camera capture, and full-resolution processing
-      // at 200MP would OOM. Import follows the same rule as capture
-      // otherwise: save straight away with the current filter and
-      // settings, and edit it later in the Album viewer if needed.
-      await _saveCapturedPhoto(await capImageBytes(await picked.readAsBytes()));
+      // Same path as a capture, without a crop. Both engines bound the
+      // size while decoding, so a 200MP gallery photo is safe.
+      final settings = PhotoSettings(filter: _filter, temp: _temp, tint: _tint, exposure: _exposure, saturation: _saturationAdjust, lut: _lutIntensity);
+      unawaited(_trackSave(_photoQueue.add(() => _savePhoto([picked.path], settings))));
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Import failed: $e')));
@@ -1474,10 +1497,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
   }
 
   Future<void> _openCameraManager() async {
+    if (_recording) return;
     final chosen = await Navigator.of(context).push<RetroFilter>(
       MaterialPageRoute<RetroFilter>(builder: (_) => const PickerPage()),
     );
-    if (chosen != null && mounted) setState(() => _filter = chosen);
+    // Also rebuilds the strip, in case cameras were hidden or shown.
+    if (mounted) setState(() => _filter = chosen ?? _filter);
   }
 
   void _updatePad(Offset pos, double w, double h) {
@@ -1536,7 +1561,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
     final color = (_temp.abs() * 100).round().toString().padLeft(2, '0');
     final palette = (_lutIntensity * 100).round().toString();
     final bottomMode = _showStylePad ? 'styles' : (_showExposure ? 'exposure' : 'default');
-    return Scaffold(
+    return PopScope(
+      // Back closes the menu first, instead of leaving the app.
+      canPop: !_showMenu,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) _setMenu(false);
+      },
+      child: Scaffold(
       backgroundColor: Colors.black,
       body: SafeArea(
         child: Stack(
@@ -1587,17 +1618,12 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                         onDoubleTap: () => setState(() => _grid = !_grid),
                         onScaleStart: (_) => _zoomBase = _zoomLevel,
                         onScaleUpdate: (d) {
-                          // v42 smoothness: the old handler awaited
-                          // setZoomLevel on every pointer move, so the
-                          // gesture serialised behind the camera driver.
-                          // Fire and forget, and rebuild the zoom label
-                          // at most every 50ms.
+                          // The camera gets the newest zoom only, and the
+                          // label rebuilds at most every 50ms.
                           final controller = _controller;
-                          if (controller == null || !controller.value.isInitialized) return;
+                          if (controller == null || !controller.value.isInitialized || d.pointerCount < 2) return;
                           final next = (_zoomBase * d.scale).clamp(_minZoom, _maxZoom);
-                          try {
-                            controller.setZoomLevel(next);
-                          } catch (_) {}
+                          _zoom.push(next);
                           final now = DateTime.now();
                           if (now.difference(_lastZoomAt).inMilliseconds >= 50 || (next - _zoomLevel).abs() > 0.5) {
                             _lastZoomAt = now;
@@ -1606,6 +1632,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                             _zoomLevel = next;
                           }
                         },
+                        onScaleEnd: (_) => setState(() {}),
                         child: ClipRRect(
                           borderRadius: BorderRadius.circular(24),
                           child: Stack(
@@ -1640,15 +1667,10 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                           ElevatedButton(
                                             onPressed: () async {
                                               if (_permissionPermanentlyDenied) {
-                                                // After the user comes back from
-                                                // Settings, retry immediately so
-                                                // a fresh grant clears the error
-                                                // instead of leaving this screen up.
+                                                // Returns as soon as Settings opens.
+                                                // _reviveCamera picks up the new
+                                                // permission when the user is back.
                                                 await openAppSettings();
-                                                if (mounted) {
-                                                  setState(() => _error = null);
-                                                  _initCamera();
-                                                }
                                               } else {
                                                 setState(() => _error = null);
                                                 _initCamera();
@@ -2044,7 +2066,13 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   Row(
                                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
                                 children: [
-                                  GestureDetector(onTap: () => Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())), onLongPress: _importPhoto, child: SizedBox(width: 64, child: Center(child: Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: 0.85))))),
+                                  GestureDetector(onTap: () { if (_recording) return; Navigator.of(context).push(MaterialPageRoute<void>(builder: (_) => const AlbumPage())); }, onLongPress: () { if (!_recording) _importPhoto(); }, child: SizedBox(width: 64, child: Center(child: Stack(
+                                    alignment: Alignment.center,
+                                    children: [
+                                      Icon(Icons.photo_library, size: 28, color: Color(0xFFF2F2F7).withValues(alpha: _pendingSaves > 0 ? 0.45 : 0.85)),
+                                      if (_pendingSaves > 0) const SizedBox(width: 40, height: 40, child: CircularProgressIndicator(strokeWidth: 2)),
+                                    ],
+                                  )))),
                                   Semantics(
                                     label: 'Shutter',
                                     button: true,
@@ -2160,7 +2188,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                 scrollCacheExtent: ScrollCacheExtent.pixels(600),
                                 scrollDirection: Axis.horizontal,
                                 padding: const EdgeInsets.symmetric(horizontal: 12),
-                                children: RetroFilter.values.where((f) => _videoMode ? f.category == 'Video looks' : f.category != 'Video looks').map((f) {
+                                children: RetroFilter.values.where((f) => _videoMode ? f.category == 'Video looks' : f.category != 'Video looks').where((f) => f == _filter || !_hiddenFilters.contains(f)).map((f) {
                                   return Padding(
                                     padding: const EdgeInsets.symmetric(horizontal: 4),
                                     child: _cameraCard(filter: f, selected: f == _filter, thumb: _thumbs[f], onTap: () => _selectFilter(f)),
@@ -2228,7 +2256,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
                                   final next = !_flash;
                                   setState(() => _flash = next);
                                   try {
-                                    await controller?.setFlashMode(next ? FlashMode.torch : FlashMode.off);
+                                    if (controller != null) await _applyFlash(controller);
                                   } catch (e) {
                                     if (context.mounted) {
                                       setState(() => _flash = !next);
@@ -2310,6 +2338,7 @@ class _ViewfinderPageState extends State<ViewfinderPage> with TickerProviderStat
       ),
           ],
         ),
+      ),
       ),
     );
   }
@@ -2481,7 +2510,10 @@ class DarkroomPage extends StatefulWidget {
 
 class _DarkroomPageState extends State<DarkroomPage> {
   late RetroFilter _filter = widget.filter;
-  late double _lutIntensity = widget.lutIntensity;
+  // A saved photo already has its film look, so editing starts at LUT 0:
+  // adding a date stamp must not also recolour it. Picking a filter
+  // brings the LUT to full.
+  late double _lutIntensity = widget.startOriginal ? 0 : widget.lutIntensity;
   late double _tintAdjust = widget.tintAdjust;
   bool _starburst = false;
   Uint8List? _shown;
@@ -2504,6 +2536,8 @@ class _DarkroomPageState extends State<DarkroomPage> {
   bool _beauty = false;
   bool _grainEnabled = true;
   bool _busy = false;
+  bool _saving = false;
+  bool _touched = false;
 
   int _reprocessToken = 0;
 
@@ -2528,6 +2562,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
     // never updated after any slider, chip, or switch change. That is
     // why Darkroom editing looked broken even though Save, which
     // processes directly, applied the settings.
+    _touched = true;
     final token = ++_reprocessToken;
     Future<void>.delayed(const Duration(milliseconds: 100), () {
       if (mounted && token == _reprocessToken) _reprocess();
@@ -2635,6 +2670,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
       final preview = await compute(downscaleIsolateJob, bytes);
       if (!mounted) return;
       setState(() {
+        _touched = true;
         _doubleBytes = bytes;
         _previewDoubleBytes = preview;
       });
@@ -2647,13 +2683,17 @@ class _DarkroomPageState extends State<DarkroomPage> {
   }
 
   Future<void> _save() async {
-    // Double-tap guard (checklist step 35): Save runs a full-resolution
-    // isolate job and writes a phone Photos copy, so a second tap
-    // while one save is running would duplicate the Photos copy.
-    if (_busy) return;
-    // Always save the full-resolution original with the current settings,
-    // never the downscaled preview shown on screen.
-    if (mounted) setState(() => _busy = true);
+    // Double-tap guard (checklist step 35). Its own flag, because _busy
+    // is also set while a preview renders, and a Save tapped in that
+    // moment used to do nothing at all.
+    if (_saving) return;
+    if (widget.existingPath != null && !_touched) {
+      // Nothing changed, so there is nothing to write. This used to
+      // apply a filter that the untouched preview never showed.
+      Navigator.of(context).pop(false);
+      return;
+    }
+    setState(() => _saving = true);
     try {
       // Cap the source first: edit-mode originals include photos
       // saved before any cap existed, and saving those at full
@@ -2671,7 +2711,13 @@ class _DarkroomPageState extends State<DarkroomPage> {
         // copy is not overwritten (the gallery API only adds new
         // copies), so the viewer offers Save to Photos to export
         // the edited version as a new copy.
-        await File(existing).writeAsBytes(bytes);
+        await writeFileAtomically(File(existing), bytes);
+        _editVersions[existing] = (_editVersions[existing] ?? 0) + 1;
+        // Same file name, new picture: drop the cached old one.
+        PaintingBinding.instance.imageCache
+          ..clear()
+          ..clearLiveImages();
+        albumRevision.value++;
         if (mounted) {
           ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Saved to Album')));
           Navigator.of(context).pop(true);
@@ -2680,8 +2726,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
       }
       final dir = await _galleryDir();
       final name = 'retro_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File('${dir.path}/$name').writeAsBytes(bytes);
-      final savedToPhotos = await _savePhotoToPhoneGallery(bytes, name.replaceAll('.jpg', ''));
+      final dest = File('${dir.path}/$name');
+      await writeFileAtomically(dest, bytes);
+      albumRevision.value++;
+      final savedToPhotos = await _savePhotoToPhoneGallery(dest.path);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
       }
@@ -2690,7 +2738,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Save failed: $e')));
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted) setState(() => _saving = false);
     }
   }
 
@@ -2703,9 +2751,12 @@ class _DarkroomPageState extends State<DarkroomPage> {
 
   @override
   Widget build(BuildContext context) {
-    return Scaffold(
+    return PopScope(
+      // Leaving mid-save would hide whether the edit was written.
+      canPop: !_saving,
+      child: Scaffold(
       appBar: AppBar(
-        title: Text('Darkroom - ${_filter.label}'),
+        title: Text(_lutIntensity > 0 ? 'Darkroom - ${_filter.label}' : 'Darkroom'),
         backgroundColor: Colors.black,
         actions: [
           IconButton(tooltip: 'Double exposure', icon: const Icon(Icons.layers), onPressed: _pickDouble),
@@ -2721,8 +2772,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
                   : Stack(
                       fit: StackFit.expand,
                       children: [
-                        Image.memory(_shown!, fit: BoxFit.contain),
-                        if (_busy)
+                        // Keep the old frame until the new one is decoded,
+                        // instead of flashing black on every change.
+                        Image.memory(_shown!, fit: BoxFit.contain, gaplessPlayback: true),
+                        if (_busy || _saving)
                           const Positioned(
                             top: 8,
                             right: 8,
@@ -2768,7 +2821,7 @@ class _DarkroomPageState extends State<DarkroomPage> {
               scrollDirection: Axis.horizontal,
               padding: const EdgeInsets.symmetric(horizontal: 12),
               children: RetroFilter.values.map((f) {
-                final selected = f == _filter;
+                final selected = f == _filter && _lutIntensity > 0;
                 return Padding(
                   padding: const EdgeInsets.symmetric(horizontal: 4),
                   child: ChoiceChip(
@@ -2777,7 +2830,10 @@ class _DarkroomPageState extends State<DarkroomPage> {
                     selectedColor: Colors.amber.shade300,
                     labelStyle: TextStyle(color: selected ? Colors.black : Color(0xFFF2F2F7)),
                     onSelected: (_) {
-                      setState(() => _filter = f);
+                      setState(() {
+                        _filter = f;
+                        if (_lutIntensity == 0) _lutIntensity = 1.0;
+                      });
                       _scheduleReprocess();
                     },
                   ),
@@ -2812,12 +2868,13 @@ class _DarkroomPageState extends State<DarkroomPage> {
                   ),
                 Padding(
                   padding: const EdgeInsets.all(16),
-                  child: ElevatedButton.icon(onPressed: _save, icon: const Icon(Icons.save), label: Text(widget.existingPath != null ? 'Save changes' : 'Save to Album')),
+                  child: ElevatedButton.icon(onPressed: _saving ? null : _save, icon: const Icon(Icons.save), label: Text(widget.existingPath != null ? 'Save changes' : 'Save to Album')),
                 ),
               ],
             ),
           ),
         ],
+      ),
       ),
     );
   }
@@ -2834,15 +2891,16 @@ class WhatsNewPage extends StatelessWidget {
                   physics: const BouncingScrollPhysics(),
         padding: const EdgeInsets.all(16),
         children: const [
-          ListTile(title: Text('v44 - Aligned HDR'), subtitle: Text('HDR frames are now aligned before merging, in native Kotlin with a Dart fallback, so hand shake no longer ghosts edges. Thumbs also decode at card size for smoother scrolling.')),
-          ListTile(title: Text('v43 - Native engine, smoother still'), subtitle: Text('HDR look and sharpening now run in native Kotlin for faster saves, with lighter menu blur, an isolated filter strip, and a capped image cache for a smoother viewfinder.')),
-          ListTile(title: Text('v42 - HDR and smoother camera'), subtitle: Text('3-frame HDR capture, HDR look and sharpening for clearer photos, plus a smoother viewfinder: faster thumbs, calmer zoom, and 120 Hz kept after resume.')),
-          ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Capture now tries the highest practical resolution first, with one JPEG encode instead of two, so saved photos stay much clearer on the S23 Ultra.')),
-          ListTile(title: Text('v40 - End-user release candidate'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, a named lens picker, and version 40 so it installs over v39.')),
+          ListTile(title: Text('v45 - Faster, cleaner, safer'), subtitle: Text('Photos save in the background, so the shutter is ready again right away. HDR takes extra frames only when a scene needs them and ignores things that moved. Night Mode now combines four frames for less noise. Photos taken with the phone held sideways are saved the right way up, and saved videos match their preview.')),
+          ListTile(title: Text('v44 - Aligned HDR'), subtitle: Text('HDR frames are aligned before they are combined, so hand shake no longer blurs edges.')),
+          ListTile(title: Text('v43 - Smoother still'), subtitle: Text('Faster photo saves and a smoother viewfinder and filter strip.')),
+          ListTile(title: Text('v42 - HDR and smoother camera'), subtitle: Text('3-frame HDR capture, sharper photos, calmer zoom, and 120 Hz kept when you return to the app.')),
+          ListTile(title: Text('v41 - Sharper photos'), subtitle: Text('Photos are taken at the highest practical resolution and stay much clearer.')),
+          ListTile(title: Text('v40 - Softer grain'), subtitle: Text('Softer film grain with a Grain switch in Darkroom, a smooth LUT slider, and a named lens picker.')),
           ListTile(title: Text('Privacy'), subtitle: Text('Camellia works fully on your device. No account, no analytics, no photos leave your phone, and audio is never recorded.')),
-          ListTile(title: Text('v3 - Derived from the full IPA inventory'), subtitle: Text('39 filters, Collage, and this changelog screen. No assets or code were taken from the IPA.')),
+          ListTile(title: Text('v3 - Collage and more filters'), subtitle: Text('39 filters, a Collage composer, and this page.')),
           ListTile(title: Text('v2 - Picker, Viewfinder, Darkroom'), subtitle: Text('Camera picker by category, large viewfinder, Darkroom reprocessing, and Album.')),
-          ListTile(title: Text('v1 - First original camera'), subtitle: Text('Camera, six original filters, date stamp, double exposure, and gallery.')),
+          ListTile(title: Text('v1 - First camera'), subtitle: Text('Camera, six original filters, date stamp, double exposure, and gallery.')),
         ],
       ),
     );
@@ -2858,37 +2916,47 @@ class CollagePage extends StatefulWidget {
 class _CollagePageState extends State<CollagePage> {
   final Set<String> _selected = {};
   Uint8List? _result;
+  bool _creating = false;
+  // Listed once per change, not on every tap.
+  late Future<List<File>> _filesFuture = _files();
 
   Future<List<File>> _files() async {
     final dir = await _galleryDir();
-    final list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg')).toList();
+    final list = dir.listSync().whereType<File>().where((f) => isAlbumFile(f.path) && f.path.toLowerCase().endsWith('.jpg')).toList();
     list.sort((a, b) => modifiedMillis(b).compareTo(modifiedMillis(a)));
     return list;
   }
 
   Future<void> _create(List<File> files) async {
+    final chosen = files.where((f) => _selected.contains(f.path)).toList();
+    if (chosen.length < 2 || _creating) return;
+    setState(() => _creating = true);
     try {
-      final chosen = files.where((f) => _selected.contains(f.path)).toList();
-      if (chosen.length < 2) return;
       final bytes = <Uint8List>[];
       for (final f in chosen) {
-        // Cap each input: an uncapped 20-photo collage of large
-        // photos built an output tens of thousands of pixels tall.
         bytes.add(await capImageBytes(await f.readAsBytes()));
       }
-      final collage = makeCollage(bytes);
+      // On an isolate: this used to freeze the whole app for as long as
+      // it took to decode every chosen photo.
+      final collage = await compute(makeCollage, bytes);
       final dir = await _galleryDir();
-      final collageName = 'collage_${DateTime.now().millisecondsSinceEpoch}.jpg';
-      await File('${dir.path}/$collageName').writeAsBytes(collage);
-      final savedToPhotos = await _savePhotoToPhoneGallery(collage, collageName.replaceAll('.jpg', ''));
+      final dest = File('${dir.path}/collage_${DateTime.now().millisecondsSinceEpoch}.jpg');
+      await writeFileAtomically(dest, collage);
+      albumRevision.value++;
+      final savedToPhotos = await _savePhotoToPhoneGallery(dest.path);
       if (mounted) {
-        setState(() => _result = collage);
+        setState(() {
+          _result = collage;
+          _filesFuture = _files();
+        });
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(savedToPhotos ? 'Saved to Album and Photos' : 'Saved to Album')));
       }
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not create collage: $e')));
       }
+    } finally {
+      if (mounted) setState(() => _creating = false);
     }
   }
 
@@ -2897,7 +2965,7 @@ class _CollagePageState extends State<CollagePage> {
     return Scaffold(
       appBar: AppBar(title: const Text('Collage'), backgroundColor: Colors.black),
       body: FutureBuilder<List<File>>(
-        future: _files(),
+        future: _filesFuture,
         builder: (context, snap) {
           if (!snap.hasData) {
             return const Center(child: CircularProgressIndicator());
@@ -2948,9 +3016,9 @@ class _CollagePageState extends State<CollagePage> {
               Padding(
                 padding: const EdgeInsets.all(16),
                 child: ElevatedButton.icon(
-                  onPressed: _selected.length >= 2 ? () => _create(files) : null,
+                  onPressed: _selected.length >= 2 && !_creating ? () => _create(files) : null,
                   icon: const Icon(Icons.grid_view),
-                  label: const Text('Create collage'),
+                  label: Text(_creating ? 'Creating...' : 'Create collage'),
                 ),
               ),
             ],
@@ -3006,8 +3074,16 @@ class _AlbumPageState extends State<AlbumPage> {
     if (mounted) setState(() => _filesFuture = _loadAllFiles());
   }
 
+  /// A selection must only hold what the user can see, or Delete would
+  /// remove photos that a new filter has hidden.
+  void _setFilter(_GalleryFilter filter) => setState(() {
+        _filter = filter;
+        _selected.clear();
+      });
+
   @override
   void dispose() {
+    albumRevision.removeListener(_refreshFiles);
     _searchController.dispose();
     super.dispose();
   }
@@ -3015,6 +3091,7 @@ class _AlbumPageState extends State<AlbumPage> {
   @override
   void initState() {
     super.initState();
+    albumRevision.addListener(_refreshFiles);
     _filesFuture = _loadAllFiles();
     _loadFavoriteNames().then((names) {
       if (mounted) setState(() => _favorites = names);
@@ -3023,13 +3100,14 @@ class _AlbumPageState extends State<AlbumPage> {
 
   Future<List<File>> _loadAllFiles() async {
     final dir = await _galleryDir();
-    var list = dir.listSync().whereType<File>().where((f) => f.path.toLowerCase().endsWith('.jpg') || f.path.toLowerCase().endsWith('.mp4')).toList();
+    var list = dir.listSync().whereType<File>().where((f) => isAlbumFile(f.path)).toList();
+    final times = {for (final f in list) f.path: _sort == _GallerySort.added ? modifiedMillis(f) : capturedMillis(f)};
     list.sort((a, b) {
       // One file deleted or changed mid-sort must not fail the whole
       // Album list: the old direct statSync threw, and the
       // FutureBuilder showed an error instead of the other photos.
-      final av = _sort == _GallerySort.added ? modifiedMillis(a) : capturedMillis(a);
-      final bv = _sort == _GallerySort.added ? modifiedMillis(b) : capturedMillis(b);
+      final av = times[a.path]!;
+      final bv = times[b.path]!;
       return _newestFirst ? bv.compareTo(av) : av.compareTo(bv);
     });
     return list;
@@ -3042,7 +3120,7 @@ class _AlbumPageState extends State<AlbumPage> {
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        title: Text('Delete $count photos?'),
+        title: Text(count == 1 ? 'Delete 1 item?' : 'Delete $count items?'),
         content: const Text('This removes them from the Camellia Album. Copies in phone Photos, if you saved them there, are not deleted.'),
         actions: [
           TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('Cancel')),
@@ -3145,11 +3223,11 @@ class _AlbumPageState extends State<AlbumPage> {
                 _refreshFiles();
               }),
               const Divider(color: Colors.white24),
-              item('All Items', _filter == _GalleryFilter.all, () => setState(() => _filter = _GalleryFilter.all)),
-              item('Photos', _filter == _GalleryFilter.photos, () => setState(() => _filter = _GalleryFilter.photos)),
-              item('Videos', _filter == _GalleryFilter.videos, () => setState(() => _filter = _GalleryFilter.videos)),
-              item('Favorites', _filter == _GalleryFilter.favorites, () => setState(() => _filter = _GalleryFilter.favorites)),
-              item('Collages', _filter == _GalleryFilter.collages, () => setState(() => _filter = _GalleryFilter.collages)),
+              item('All Items', _filter == _GalleryFilter.all, () => _setFilter(_GalleryFilter.all)),
+              item('Photos', _filter == _GalleryFilter.photos, () => _setFilter(_GalleryFilter.photos)),
+              item('Videos', _filter == _GalleryFilter.videos, () => _setFilter(_GalleryFilter.videos)),
+              item('Favorites', _filter == _GalleryFilter.favorites, () => _setFilter(_GalleryFilter.favorites)),
+              item('Collages', _filter == _GalleryFilter.collages, () => _setFilter(_GalleryFilter.collages)),
               const Divider(color: Colors.white24),
               const Padding(padding: EdgeInsets.fromLTRB(16, 4, 16, 4), child: Text('View Options', style: TextStyle(color: Colors.white70))),
               item('Grid: 3 across', _columns == 3, () => setState(() => _columns = 3)),
@@ -3165,6 +3243,7 @@ class _AlbumPageState extends State<AlbumPage> {
               const Divider(color: Colors.white24),
               item('Remove Filter', _filter == _GalleryFilter.all && _sort == _GallerySort.added && _newestFirst && _columns == 3, () {
                 _filter = _GalleryFilter.all;
+                _selected.clear();
                 _sort = _GallerySort.added;
                 _newestFirst = true;
                 _columns = 3;
@@ -3230,13 +3309,15 @@ class _AlbumPageState extends State<AlbumPage> {
                                     });
                                     return;
                                   }
-                                  final changed = await Navigator.of(context).push<bool>(MaterialPageRoute<bool>(builder: (_) => GalleryViewerPage(files: files, initialIndex: i)));
-                                  if (changed == true && context.mounted) {
-                                    final names = await _loadFavoriteNames();
-                                    if (context.mounted) {
-                                      _favorites = names;
-                                      _refreshFiles();
-                                    }
+                                  await Navigator.of(context).push<void>(MaterialPageRoute<void>(builder: (_) => GalleryViewerPage(files: files, initialIndex: i)));
+                                  // Always reload: the system back gesture
+                                  // returns no result, and the Album then
+                                  // kept deleted photos and old favorites,
+                                  // and could write those old favorites back.
+                                  final names = await _loadFavoriteNames();
+                                  if (context.mounted) {
+                                    _favorites = names;
+                                    _refreshFiles();
                                   }
                                 },
                                 child: Stack(
@@ -3252,7 +3333,7 @@ class _AlbumPageState extends State<AlbumPage> {
                                         child: const Center(child: Icon(Icons.play_circle_fill, size: 40, color: Colors.white70, semanticLabel: 'Video')),
                                       )
                                     else
-                                      Image.file(file, fit: BoxFit.cover, cacheWidth: 400, semanticLabel: 'Photo'),
+                                      Image.file(file, key: ValueKey('${file.path}-${_editVersions[file.path]}'), fit: BoxFit.cover, cacheWidth: 400, semanticLabel: 'Photo'),
                                     // Thin cell border, so even a black
                                     // photo or video still shows its
                                     // own grid cell boundary.
@@ -3341,12 +3422,16 @@ class _AlbumPageState extends State<AlbumPage> {
                                     autofocus: true,
                                     style: const TextStyle(color: Colors.white),
                                     decoration: const InputDecoration(hintText: 'Search by date, e.g. 2026-10-28', hintStyle: TextStyle(color: Colors.white54), border: InputBorder.none),
-                                    onChanged: (v) => setState(() => _searchQuery = v),
+                                    onChanged: (v) => setState(() {
+                                      _searchQuery = v;
+                                      _selected.clear();
+                                    }),
                                   ),
                                 ),
                                 GestureDetector(
                                   onTap: () => setState(() {
                                     _searchActive = false;
+                                    _selected.clear();
                                     _searchQuery = '';
                                     _searchController.clear();
                                   }),
@@ -3396,20 +3481,22 @@ class _AlbumPageState extends State<AlbumPage> {
                               onPressed: _selected.isEmpty
                                   ? null
                                   : () async {
+                                      // A copy: changing the selection while
+                                      // this runs used to break the loop.
+                                      final names = _selected.toList();
+                                      setState(() {
+                                        _selected.clear();
+                                        _selectMode = false;
+                                      });
                                       final dir = await _galleryDir();
                                       var saved = 0;
-                                      for (final name in _selected) {
-                                        final file = File('${dir.path}/$name');
-                                        if (!await file.exists()) continue;
-                                        final ok = name.toLowerCase().endsWith('.mp4') ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), name.replaceAll('.jpg', '').replaceAll('.mp4', ''));
+                                      for (final name in names) {
+                                        final path = '${dir.path}/$name';
+                                        final ok = name.toLowerCase().endsWith('.mp4') ? await _saveVideoToPhoneGallery(path) : await _savePhotoToPhoneGallery(path);
                                         if (ok) saved++;
                                       }
                                       if (context.mounted) {
-                                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved $saved of ${_selected.length} to Photos')));
-                                        setState(() {
-                                          _selected.clear();
-                                          _selectMode = false;
-                                        });
+                                        ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Saved $saved of ${names.length} to Photos')));
                                       }
                                     },
                               child: const Text('Save to Photos'),
@@ -3590,11 +3677,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
   late List<File> _files;
   late int _index;
   Set<String> _favorites = {};
-  bool _changed = false;
   bool _saving = false;
-  // Bumped after an Edit save, so the viewer reloads the overwritten
-  // file instead of showing the cached image.
-  int _editVersion = 0;
 
   @override
   void initState() {
@@ -3621,7 +3704,6 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
       } else {
         _favorites.add(name);
       }
-      _changed = true;
     });
     await _saveFavoriteNames(_favorites);
   }
@@ -3630,10 +3712,12 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
     // Delete used to run on a single tap with no confirmation and
     // no error handling: one mis-tap permanently lost the internal
     // copy. Confirm first, and never crash on a vanished file.
+    // Fixed before the dialog, so nothing can change what it refers to.
+    final file = _files[_index];
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (c) => AlertDialog(
-        title: const Text('Delete this photo?'),
+        title: Text(file.path.toLowerCase().endsWith('.mp4') ? 'Delete this video?' : 'Delete this photo?'),
         content: const Text('This removes it from the Camellia Album. A copy in phone Photos, if you saved one there, is not deleted.'),
         actions: [
           TextButton(onPressed: () => Navigator.of(c).pop(false), child: const Text('Cancel')),
@@ -3643,11 +3727,10 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
     );
     if (confirmed != true || !mounted) return;
     try {
-      final file = _files[_index];
-      await file.delete();
+      if (await file.exists()) await file.delete();
       final names = _favorites..remove(_baseName(file));
       await _saveFavoriteNames(names);
-      if (mounted) Navigator.of(context).pop(true);
+      if (mounted) Navigator.of(context).pop();
     } catch (e) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('Could not delete: $e')));
@@ -3663,7 +3746,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
     try {
       final file = _files[_index];
       final isVideo = file.path.toLowerCase().endsWith('.mp4');
-      final ok = isVideo ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(await file.readAsBytes(), _baseName(file).replaceAll('.jpg', ''));
+      final ok = isVideo ? await _saveVideoToPhoneGallery(file.path) : await _savePhotoToPhoneGallery(file.path);
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(ok ? 'Saved to Photos' : 'Could not save to Photos')));
       }
@@ -3686,17 +3769,14 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
       MaterialPageRoute<bool>(
         builder: (_) => DarkroomPage(
           originalBytes: bytes,
-          filter: RetroFilter.slide35,
+          filter: RetroFilter.classicSLR,
           existingPath: file.path,
           startOriginal: true,
         ),
       ),
     );
       if (saved == true && mounted) {
-        setState(() {
-          _editVersion++;
-          _changed = true;
-        });
+        setState(() {});
       }
     } catch (e) {
       if (mounted) {
@@ -3753,7 +3833,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
         backgroundColor: Colors.black,
         leading: IconButton(
           icon: const Icon(Icons.arrow_back),
-          onPressed: () => Navigator.of(context).pop(_changed),
+          onPressed: () => Navigator.of(context).pop(),
         ),
       ),
       body: Stack(
@@ -3769,7 +3849,7 @@ class _GalleryViewerPageState extends State<GalleryViewerPage> {
               return InteractiveViewer(
                 minScale: 1.0,
                 maxScale: 4.0,
-                child: Center(child: Image.file(item, key: ValueKey('${item.path}-$_editVersion'), fit: BoxFit.contain, semanticLabel: 'Photo')),
+                child: Center(child: Image.file(item, key: ValueKey('${item.path}-${_editVersions[item.path]}'), fit: BoxFit.contain, semanticLabel: 'Photo')),
               );
             },
           ),
@@ -3828,6 +3908,7 @@ class _ViewerVideoState extends State<_ViewerVideo> {
   void initState() {
     super.initState();
     _controller = VideoPlayerController.file(widget.file);
+    _controller.addListener(_onPlayback);
     _controller.initialize().then((_) {
       if (mounted) {
         setState(() => _ready = true);
@@ -3838,8 +3919,17 @@ class _ViewerVideoState extends State<_ViewerVideo> {
     });
   }
 
+  bool _playing = false;
+
+  /// Shows the play button again when the video reaches its end.
+  void _onPlayback() {
+    final playing = _controller.value.isPlaying;
+    if (mounted && playing != _playing) setState(() => _playing = playing);
+  }
+
   @override
   void dispose() {
+    _controller.removeListener(_onPlayback);
     _controller.dispose();
     super.dispose();
   }
